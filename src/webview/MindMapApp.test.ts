@@ -43,6 +43,21 @@ describe('MindMapApp', () => {
         }).toThrow('Container element not found');
     });
 
+    test('should not overwrite window.confirm on module load', () => {
+        const originalConfirm = window.confirm;
+        const customConfirm = jest.fn(() => false);
+        window.confirm = customConfirm;
+
+        try {
+            jest.isolateModules(() => {
+                require('./MindMapApp');
+            });
+            expect(window.confirm).toBe(customConfirm);
+        } finally {
+            window.confirm = originalConfirm;
+        }
+    });
+
     test('should initialize Kakidash with container', () => {
         app = new MindMapApp(container);
         expect(Kakidash).toHaveBeenCalledWith(container, expect.objectContaining({
