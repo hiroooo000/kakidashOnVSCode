@@ -6,8 +6,11 @@ interface VSCodeAPI {
 }
 
 export class MindMapApp {
+    private static wrappedClipboards = new WeakSet<object>();
     private board: Kakidash | undefined;
     private isSyncing = true;
+    private pendingChangeEmit = false;
+    private hasLoadedOnce = false;
     private selectedNodeId: string | null = null;
     private lastSentText: string | null = null;
     private vscode: VSCodeAPI | undefined;
@@ -40,63 +43,78 @@ export class MindMapApp {
             getImage: (ref: string) => this.myMemoryImageMap[ref]
         });
 
-        // Set up message listener for import responses
+        // Set up message listener and clipboard fallback for VSCode Webview
         if (vscode) {
             window.addEventListener('message', this.handleMessage.bind(this));
+            this.installClipboardFallback(vscode);
         }
 
         if (this.onChange) {
             this.board.on('model:change', () => {
-                if (this.isSyncing) {
+                if (this.isSyncing || this.pendingChangeEmit) {
                     return;
                 }
-                // Perform garbage collection for images in memory before getting them for save
-                this.board?.gcImages();
-                
-                const data = this.board?.getData();
-                const images = this.board?.getImages();
-                if (data && this.onChange) {
-                    const sanitizedData = this.sanitizeSelection(data);
-                    const text = JSON.stringify(sanitizedData, null, 2);
-                    this.lastSentText = text;
-                    this.onChange(text, images);
-                }
-            });
-
-            // Track selection
-            this.board.on('node:select', (id: string | null) => {
-                this.selectedNodeId = id;
-            });
-
-            // Re-focus container when a node is deleted to maintain keyboard navigation
-            this.board.on('node:remove', () => {
-                setTimeout(() => {
-                    if (document.activeElement === document.body || !this.container.contains(document.activeElement)) {
-                        this.container.focus();
+                this.pendingChangeEmit = true;
+                // Defer reading state by a microtask so synchronous follow-up calls
+                // (e.g., removeNode calling selectNode(parentId) after deleteNode) settle first.
+                queueMicrotask(() => {
+                    if (!this.pendingChangeEmit) {
+                        return;
                     }
-                }, 10);
+                    this.pendingChangeEmit = false;
+                    if (this.isSyncing || !this.board || !this.onChange) {
+                        return;
+                    }
+                    const data = this.board.getData();
+                    const allImages = this.board.getImages();
+                    if (data) {
+                        const sanitizedData = this.sanitizeSelection(data);
+                        const referencedImages = this.filterReferencedImages(
+                            sanitizedData.nodeData ?? sanitizedData,
+                            allImages
+                        );
+                        const text = JSON.stringify(sanitizedData, null, 2);
+                        this.lastSentText = text;
+                        this.onChange(text, referencedImages);
+                    }
+                });
             });
         }
+
+        // Track selection regardless of whether onChange is provided
+        this.board.on('node:select', (id: string | null) => {
+            this.selectedNodeId = id;
+        });
+
+        // Re-focus container when a node is deleted to maintain keyboard navigation
+        this.board.on('node:remove', () => {
+            setTimeout(() => {
+                if (
+                    !this.isEditingOrDialogOpen() &&
+                    (document.activeElement === document.body || !this.container.contains(document.activeElement))
+                ) {
+                    this.container.focus();
+                }
+            }, 10);
+        });
+
+        // Ensure textarea text color matches the selected node when editing starts
+        this.container.addEventListener('focusin', (e: FocusEvent) => {
+            const target = e.target as HTMLElement | null;
+            if (target && target.tagName === 'TEXTAREA') {
+                const selectedNode = this.container.querySelector('.mindmap-node[data-selected="true"]') as HTMLElement | null;
+                const computedColor = selectedNode ? window.getComputedStyle(selectedNode).color : '';
+                (target as HTMLTextAreaElement).style.color = computedColor || 'var(--vscode-input-foreground, inherit)';
+            }
+        });
 
         // Ensure container can be focused
         this.container.focus();
 
-        // Re-focus when window gets focus (e.g. switching tabs back)
+        // Re-focus when window gets focus (e.g. switching tabs back) unless editing/dialog is active
         window.addEventListener('focus', () => {
-            this.container.focus();
-        });
-
-        // Listen for keydown to handle initial focus when nothing is selected
-        window.addEventListener('keydown', (e) => {
-            if (!this.board) { return; }
-            if (this.selectedNodeId) { return; }
-
-            if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'h', 'j', 'k', 'l'].includes(e.key)) {
-                e.preventDefault();
-                const root = this.board.getRoot();
-                if (root) {
-                    this.board.selectNode(root.id);
-                }
+            if (!this.isEditingOrDialogOpen()) {
+                this.container.focus();
             }
         });
     }
@@ -105,11 +123,17 @@ export class MindMapApp {
         if (!this.board) {
             return;
         }
-        if (options.maxNodeWidth !== undefined) {
-            this.board.setMaxNodeWidth(options.maxNodeWidth);
-        }
-        if (options.customStyles) {
-            this.board.updateGlobalStyles(options.customStyles);
+        const prevSyncing = this.isSyncing;
+        this.isSyncing = true;
+        try {
+            if (options.maxNodeWidth !== undefined) {
+                this.board.setMaxNodeWidth(options.maxNodeWidth);
+            }
+            if (options.customStyles) {
+                this.board.updateGlobalStyles(options.customStyles);
+            }
+        } finally {
+            this.isSyncing = prevSyncing;
         }
     }
 
@@ -122,10 +146,11 @@ export class MindMapApp {
         if (!this.board) {
             return;
         }
-        if (this.lastSentText !== null && this.normalizeLineEndings(text) === this.normalizeLineEndings(this.lastSentText)) {
+        if (this.lastSentText !== null && this.isSemanticallyEqualJson(text, this.lastSentText)) {
             this.isSyncing = false;
             return;
         }
+        this.pendingChangeEmit = false;
         if (images) {
             this.myMemoryImageMap = images;
         }
@@ -197,22 +222,51 @@ export class MindMapApp {
                     // Trigger a change after loadData finishes to save the new thumbnails
                     setTimeout(() => {
                         const updatedData = this.board?.getData();
-                        const updatedImages = this.board?.getImages();
+                        const allUpdatedImages = this.board?.getImages();
                         if (updatedData && this.onChange) {
-                            this.onChange(JSON.stringify(updatedData, null, 2), updatedImages);
+                            const sanitizedUpdated = this.sanitizeSelection(updatedData);
+                            const referencedImages = this.filterReferencedImages(
+                                sanitizedUpdated.nodeData ?? sanitizedUpdated,
+                                allUpdatedImages
+                            );
+                            const updatedText = JSON.stringify(sanitizedUpdated, null, 2);
+                            this.lastSentText = updatedText;
+                            this.onChange(updatedText, referencedImages);
                         }
                     }, 500);
                 }
             }
 
-            this.board.loadData(this.sanitizeSelection(data));
+            let prevIds: Set<string> | null = null;
+            let prevParentMap: Map<string, string | null> | null = null;
+            let prevSelectedId: string | null = null;
+            if (this.hasLoadedOnce) {
+                const prevRoot = typeof this.board.getRoot === 'function' ? this.board.getRoot() : null;
+                if (prevRoot && typeof prevRoot === 'object') {
+                    const collectedIds = new Set<string>();
+                    const collectedParents = new Map<string, string | null>();
+                    this.collectTreeStructure(prevRoot, null, collectedIds, collectedParents);
+                    if (collectedIds.size > 0) {
+                        prevIds = collectedIds;
+                        prevParentMap = collectedParents;
+                    }
+                }
+                prevSelectedId =
+                    (typeof this.board.getSelectedNodeId === 'function' ? this.board.getSelectedNodeId() : null) ??
+                    this.selectedNodeId;
+            }
+
+            this.board.loadData(this.reconcileSelection(data, prevIds, prevParentMap, prevSelectedId));
+            this.hasLoadedOnce = true;
         } finally {
             this.isSyncing = false;
         }
 
-        // Ensure focus after loading new data
+        // Ensure focus after loading new data unless editing or a modal dialog is open
         setTimeout(() => {
-            this.container.focus();
+            if (!this.isEditingOrDialogOpen()) {
+                this.container.focus();
+            }
         }, 0);
     }
 
@@ -331,6 +385,210 @@ export class MindMapApp {
 
     private normalizeLineEndings(text: string): string {
         return text.replace(/\r\n/g, '\n');
+    }
+
+    private isSemanticallyEqualJson(a: string, b: string): boolean {
+        const normA = this.normalizeLineEndings(a);
+        const normB = this.normalizeLineEndings(b);
+        if (normA === normB || normA.trim() === normB.trim()) {
+            return true;
+        }
+        try {
+            return JSON.stringify(JSON.parse(normA)) === JSON.stringify(JSON.parse(normB));
+        } catch {
+            return false;
+        }
+    }
+
+    private isEditingOrDialogOpen(): boolean {
+        const active = document.activeElement as HTMLElement | null;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+            return true;
+        }
+        return document.querySelector('[data-kakidash-dialog]') !== null;
+    }
+
+    private installClipboardFallback(vscode: VSCodeAPI): void {
+        if (typeof navigator === 'undefined') {
+            return;
+        }
+        const fallbackWrite = (text: string): Promise<void> => {
+            vscode.postMessage({ type: 'clipboard-write', text });
+            return Promise.resolve();
+        };
+        const clipboard = navigator.clipboard as (Clipboard & { writeText?: (text: string) => Promise<void> }) | undefined;
+        if (clipboard) {
+            if (MindMapApp.wrappedClipboards.has(clipboard)) {
+                return;
+            }
+            const originalWriteText = typeof clipboard.writeText === 'function'
+                ? clipboard.writeText.bind(clipboard)
+                : null;
+            const wrappedWriteText = async (text: string): Promise<void> => {
+                if (originalWriteText) {
+                    try {
+                        await originalWriteText(text);
+                        return;
+                    } catch {
+                        // Fall back to VS Code clipboard API
+                    }
+                }
+                await fallbackWrite(text);
+            };
+            try {
+                clipboard.writeText = wrappedWriteText;
+                MindMapApp.wrappedClipboards.add(clipboard);
+            } catch {
+                try {
+                    Object.defineProperty(clipboard, 'writeText', {
+                        value: wrappedWriteText,
+                        configurable: true,
+                        writable: true
+                    });
+                    MindMapApp.wrappedClipboards.add(clipboard);
+                } catch {
+                    // Ignore if clipboard object cannot be modified
+                }
+            }
+            return;
+        }
+        try {
+            const polyfill = { writeText: fallbackWrite };
+            Object.defineProperty(navigator, 'clipboard', {
+                value: polyfill,
+                configurable: true
+            });
+            MindMapApp.wrappedClipboards.add(polyfill);
+        } catch {
+            // Ignore if navigator.clipboard cannot be defined
+        }
+    }
+
+    private filterReferencedImages(node: any, images?: Record<string, string>): Record<string, string> | undefined {
+        if (!images) {
+            return undefined;
+        }
+        const referenced = new Set<string>();
+        this.collectImageRefs(node, referenced);
+        const result: Record<string, string> = {};
+        for (const ref of referenced) {
+            if (Object.prototype.hasOwnProperty.call(images, ref)) {
+                result[ref] = images[ref];
+            }
+        }
+        return result;
+    }
+
+    private collectImageRefs(node: any, refs: Set<string>): void {
+        if (!node || typeof node !== 'object') {
+            return;
+        }
+        if (typeof node.imageRef === 'string') {
+            refs.add(node.imageRef);
+        }
+        if (Array.isArray(node.children)) {
+            for (const child of node.children) {
+                this.collectImageRefs(child, refs);
+            }
+        }
+    }
+
+    private collectTreeStructure(
+        node: any,
+        parentId: string | null,
+        ids: Set<string>,
+        parentMap: Map<string, string | null>
+    ): void {
+        if (!node || typeof node !== 'object') {
+            return;
+        }
+        const id = typeof node.id === 'string' ? node.id : null;
+        if (id) {
+            ids.add(id);
+            parentMap.set(id, parentId);
+        }
+        if (Array.isArray(node.children)) {
+            for (const child of node.children) {
+                this.collectTreeStructure(child, id ?? parentId, ids, parentMap);
+            }
+        }
+    }
+
+    private collectBfsOrder(rootNode: any): { ids: Set<string>; order: string[] } {
+        const ids = new Set<string>();
+        const order: string[] = [];
+        if (!rootNode || typeof rootNode !== 'object') {
+            return { ids, order };
+        }
+        const queue: any[] = [rootNode];
+        while (queue.length > 0) {
+            const current = queue.shift();
+            if (!current || typeof current !== 'object') {
+                continue;
+            }
+            if (typeof current.id === 'string') {
+                ids.add(current.id);
+                order.push(current.id);
+            }
+            if (Array.isArray(current.children)) {
+                for (const child of current.children) {
+                    queue.push(child);
+                }
+            }
+        }
+        return { ids, order };
+    }
+
+    private reconcileSelection<T extends { nodeData?: any; selectedId?: string; selectedIds?: string[] }>(
+        data: T,
+        prevIds: Set<string> | null,
+        prevParentMap: Map<string, string | null> | null,
+        prevSelectedId: string | null
+    ): T {
+        const sanitized = this.sanitizeSelection(data);
+        if (!prevIds || !prevParentMap || !sanitized.nodeData) {
+            return sanitized;
+        }
+
+        const { ids: nextIds, order: nextOrder } = this.collectBfsOrder(sanitized.nodeData);
+        const addedId = nextOrder.find(id => !prevIds.has(id));
+        if (addedId) {
+            return {
+                ...sanitized,
+                selectedId: addedId,
+                selectedIds: [addedId]
+            };
+        }
+
+        if (prevSelectedId) {
+            if (nextIds.has(prevSelectedId)) {
+                return {
+                    ...sanitized,
+                    selectedId: prevSelectedId,
+                    selectedIds: [prevSelectedId]
+                };
+            }
+            let ancestor = prevParentMap.get(prevSelectedId) ?? null;
+            while (ancestor) {
+                if (nextIds.has(ancestor)) {
+                    return {
+                        ...sanitized,
+                        selectedId: ancestor,
+                        selectedIds: [ancestor]
+                    };
+                }
+                ancestor = prevParentMap.get(ancestor) ?? null;
+            }
+            if (typeof sanitized.nodeData.id === 'string') {
+                return {
+                    ...sanitized,
+                    selectedId: sanitized.nodeData.id,
+                    selectedIds: [sanitized.nodeData.id]
+                };
+            }
+        }
+
+        return sanitized;
     }
 
     /**

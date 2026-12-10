@@ -7,7 +7,11 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
     public static register(context: vscode.ExtensionContext): vscode.Disposable {
         const provider = new MindMapPanel(context);
-        const providerRegistration = vscode.window.registerCustomEditorProvider(MindMapPanel.viewType, provider);
+        const providerRegistration = vscode.window.registerCustomEditorProvider(
+            MindMapPanel.viewType,
+            provider,
+            { webviewOptions: { retainContextWhenHidden: true } }
+        );
         return providerRegistration;
     }
 
@@ -41,15 +45,31 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         webviewPanel.webview.html = this.getHtmlForWebview(webviewPanel.webview, document);
 
         let lastKnownText = document.getText();
+        let queuedTargetText = lastKnownText;
+        let activeEditCount = 0;
+        const pendingEditTexts: string[] = [];
+        let editQueue: Promise<void> = Promise.resolve();
 
         // Listen for changes to the document (though we are focused on read-only for now or initial load)
         const changeDocumentSubscription = vscode.workspace.onDidChangeTextDocument(e => {
             if (e.document.uri.toString() === document.uri.toString()) {
-                const currentText = document.getText();
-                if (this.normalizeLineEndings(currentText) === this.normalizeLineEndings(lastKnownText)) {
+                if (e.contentChanges.length === 0) {
                     return;
                 }
+                const currentText = document.getText();
+                if (this.isSemanticallyEqualJson(currentText, lastKnownText)) {
+                    lastKnownText = currentText;
+                    return;
+                }
+                if (activeEditCount > 0) {
+                    const pendingIndex = pendingEditTexts.findIndex(t => this.isSemanticallyEqualJson(currentText, t));
+                    if (pendingIndex !== -1) {
+                        pendingEditTexts.splice(0, pendingIndex + 1);
+                        return;
+                    }
+                }
                 lastKnownText = currentText;
+                queuedTargetText = currentText;
                 this.updateWebview(webviewPanel.webview, document);
             }
         });
@@ -83,13 +103,38 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                     this.updateSettings(webviewPanel.webview);
                     await this.updateWebview(webviewPanel.webview, document);
                     return;
-                case 'change':
-                    if (this.normalizeLineEndings(lastKnownText) !== this.normalizeLineEndings(e.text)) {
-                        lastKnownText = e.text;
-                        await this.updateTextDocument(document, e.text);
+                case 'change': {
+                    const shouldApplyText = !this.isSemanticallyEqualJson(queuedTargetText, e.text);
+                    if (shouldApplyText) {
+                        queuedTargetText = e.text;
+                        pendingEditTexts.push(e.text);
+                        activeEditCount += 1;
                     }
-                    if (e.images) {
-                        await this.saveImages(document.uri, e.images);
+                    editQueue = editQueue
+                        .then(async () => {
+                            if (shouldApplyText) {
+                                try {
+                                    lastKnownText = e.text;
+                                    await this.updateTextDocument(document, e.text);
+                                } finally {
+                                    activeEditCount -= 1;
+                                    if (activeEditCount === 0) {
+                                        pendingEditTexts.length = 0;
+                                    }
+                                }
+                            }
+                            if (e.images && Object.keys(e.images).length > 0) {
+                                await this.saveImages(document.uri, e.images);
+                            }
+                        })
+                        .catch(err => {
+                            console.error('Failed to apply text document edit:', err);
+                        });
+                    return;
+                }
+                case 'clipboard-write':
+                    if (typeof e.text === 'string') {
+                        await vscode.env.clipboard.writeText(e.text);
                     }
                     return;
                 case 'request-import':
@@ -104,6 +149,19 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
     private normalizeLineEndings(text: string): string {
         return text.replace(/\r\n/g, '\n');
+    }
+
+    private isSemanticallyEqualJson(a: string, b: string): boolean {
+        const normA = this.normalizeLineEndings(a);
+        const normB = this.normalizeLineEndings(b);
+        if (normA === normB || normA.trim() === normB.trim()) {
+            return true;
+        }
+        try {
+            return JSON.stringify(JSON.parse(normA)) === JSON.stringify(JSON.parse(normB));
+        } catch {
+            return false;
+        }
     }
 
     private updateTextDocument(document: vscode.TextDocument, text: string) {
@@ -127,6 +185,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         const config = vscode.workspace.getConfiguration('kakidash');
         const nodeWidth = config.get<number>('nodeWidth', 300);
         const customStyles = getKakidashStyles(config);
+        const locale = vscode.env.language?.toLowerCase().startsWith('ja') ? 'ja' : 'en';
 
         // Use a nonce to whitelist which scripts can be run
         const nonce = getNonce();
@@ -142,16 +201,6 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                     body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background-color: var(--vscode-editor-background, white); }
                     #mindmap-container { width: 100%; height: 100%; outline: none; }
                     .mindmap-node { width: max-content; }
-                    
-                    /* Improve visibility of the editing textarea in dark/high-contrast mode */
-                    body.vscode-dark textarea {
-                        color: var(--vscode-input-foreground, #ffffff) !important;
-                        background-color: var(--vscode-input-background, #333333) !important;
-                    }
-                    body.vscode-high-contrast textarea {
-                        color: var(--vscode-input-foreground, #ffffff) !important;
-                        background-color: var(--vscode-input-background, #000000) !important;
-                    }
                 </style>
             </head>
             <body>
@@ -159,7 +208,8 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 <script nonce="${nonce}">
                     window.KAKIDASH_OPTIONS = {
                         maxNodeWidth: ${nodeWidth},
-                        customStyles: ${JSON.stringify(customStyles)}
+                        customStyles: ${JSON.stringify(customStyles)},
+                        locale: ${JSON.stringify(locale)}
                     };
                 </script>
                 <script nonce="${nonce}" src="${scriptUri}"></script>
@@ -266,9 +316,10 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                     
                     // Detect mime type from extension
                     const ext = path.extname(fileName).toLowerCase().slice(1);
-                    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 
-                                 ext === 'gif' ? 'image/gif' : 
-                                 ext === 'svg' ? 'image/svg+xml' : 'image/png';
+                    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
+                                 ext === 'gif' ? 'image/gif' :
+                                 ext === 'svg' ? 'image/svg+xml' :
+                                 ext === 'webp' ? 'image/webp' : 'image/png';
                     
                     images[fileName] = `data:${mime};base64,${base64}`;
                 }
@@ -453,7 +504,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             webview.postMessage({
                 type: 'import-response',
                 requestId,
-                data: fileData.buffer
+                data: fileData.buffer.slice(fileData.byteOffset, fileData.byteOffset + fileData.byteLength)
             });
         } catch (error) {
             console.error('Error handling import request:', error);
@@ -482,7 +533,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 filters['PNG Files'] = ['png'];
             } else if (format === 'svg') {
                 filters['SVG Files'] = ['svg'];
-            } else if (format === 'markdown') {
+            } else if (format === 'markdown' || format === 'md') {
                 filters['Markdown Files'] = ['md'];
                 extension = 'md';
             }
