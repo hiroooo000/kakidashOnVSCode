@@ -1,9 +1,9 @@
 
-export function getNonce() {
-    let text = '';
-    const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    for (let i = 0; i < 32; i++) {
-        text += possible.charAt(Math.floor(Math.random() * possible.length));
-    }
-    return text;
+import * as crypto from 'crypto';
+
+/**
+ * Generates a cryptographically strong random nonce for Content Security Policy headers.
+ */
+export function getNonce(): string {
+    return crypto.randomBytes(16).toString('hex');
 }

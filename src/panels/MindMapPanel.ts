@@ -37,8 +37,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         webviewPanel.webview.options = {
             enableScripts: true,
             localResourceRoots: [
-                vscode.Uri.joinPath(this.context.extensionUri, 'node_modules'),
-                vscode.Uri.joinPath(this.context.extensionUri, 'dist'), // For other assets if needed
+                vscode.Uri.joinPath(this.context.extensionUri, 'dist') // For bundled webview assets
             ]
         };
 
@@ -223,6 +222,37 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         return vscode.workspace.applyEdit(edit);
     }
 
+    /**
+     * Serializes a value to JSON with HTML/script-breaking characters escaped for inline <script> blocks.
+     */
+    private serializeForInlineScript(value: unknown): string {
+        return JSON.stringify(value)
+            .replace(/</g, '\\u003c')
+            .replace(/>/g, '\\u003e')
+            .replace(/&/g, '\\u0026')
+            .replace(/\u2028/g, '\\u2028')
+            .replace(/\u2029/g, '\\u2029');
+    }
+
+    /**
+     * Validates that an image filename is a plain single file name confined to the target images directory.
+     */
+    private isSafeImageFileName(ref: string, imagesDirPath: string): boolean {
+        if (!ref || typeof ref !== 'string' || ref === '.' || ref === '..') {
+            return false;
+        }
+        if (/[/\\\0]/.test(ref)) {
+            return false;
+        }
+        if (path.basename(ref) !== ref || path.win32.basename(ref) !== ref) {
+            return false;
+        }
+        const resolvedDir = path.resolve(imagesDirPath);
+        const resolvedFile = path.resolve(resolvedDir, ref);
+        const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : resolvedDir + path.sep;
+        return resolvedFile.startsWith(dirPrefix);
+    }
+
     private getHtmlForWebview(webview: vscode.Webview, document: vscode.TextDocument): string {
         // Local path to main script run in the webview
         const scriptPathOnDisk = vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'webview.js');
@@ -230,7 +260,8 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
         // Get initial settings
         const config = vscode.workspace.getConfiguration('kakidash');
-        const nodeWidth = config.get<number>('nodeWidth', 300);
+        const rawNodeWidth = config.get<number>('nodeWidth', 300);
+        const safeNodeWidth = typeof rawNodeWidth === 'number' && Number.isFinite(rawNodeWidth) ? rawNodeWidth : 300;
         const customStyles = getKakidashStyles(config);
         const locale = vscode.env.language?.toLowerCase().startsWith('ja') ? 'ja' : 'en';
 
@@ -242,6 +273,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             <html lang="en">
             <head>
                 <meta charset="UTF-8">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data: blob:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource};">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 <title>Kakidash Mindmap</title>
                 <style>
@@ -254,13 +286,14 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 <div id="mindmap-container" tabindex="-1"></div>
                 <script nonce="${nonce}">
                     window.KAKIDASH_OPTIONS = {
-                        maxNodeWidth: ${nodeWidth},
-                        customStyles: ${JSON.stringify(customStyles)},
-                        locale: ${JSON.stringify(locale)}
+                        maxNodeWidth: ${safeNodeWidth},
+                        customStyles: ${this.serializeForInlineScript(customStyles)},
+                        locale: ${this.serializeForInlineScript(locale)}
                     };
                 </script>
                 <script nonce="${nonce}" src="${scriptUri}"></script>
             </body>
+            </html>
         `;
     }
 
@@ -304,6 +337,10 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
         // Save new/updated images
         for (const [ref, base64Data] of Object.entries(images)) {
+            if (!this.isSafeImageFileName(ref, imagesDir.fsPath)) {
+                console.warn(`Skipping unsafe image filename: ${ref}`);
+                continue;
+            }
             if (savedDiskImageRefs?.has(ref)) {
                 continue;
             }

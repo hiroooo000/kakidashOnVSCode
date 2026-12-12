@@ -114,6 +114,7 @@ describe('MindMapPanel', () => {
             webview: {
                 options: {},
                 html: '',
+                cspSource: 'vscode-webview://mock-csp-source',
                 asWebviewUri: jest.fn((uri: vscode.Uri) => uri),
                 postMessage: jest.fn().mockResolvedValue(true),
                 onDidReceiveMessage: jest.fn((handler: (message: any) => Promise<void>) => {
@@ -447,5 +448,81 @@ describe('MindMapPanel', () => {
         await receiveMessageHandler?.({ type: 'change', text: textWithImage, images: imagesPayload });
         await new Promise((r) => setTimeout(r, 0));
         expect(vscode.workspace.fs.writeFile).toHaveBeenCalledTimes(1);
+    });
+
+    test('should configure CSP meta tag, restrict localResourceRoots to dist, and close html tag', async () => {
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+        expect(webviewPanel.webview.options.localResourceRoots).toEqual([
+            expect.objectContaining({ fsPath: '/ext/dist' })
+        ]);
+
+        const html = webviewPanel.webview.html;
+        const nonceMatch = html.match(/<script nonce="([0-9a-f]{32})">/);
+        expect(nonceMatch).not.toBeNull();
+        const nonce = nonceMatch?.[1];
+
+        expect(html).toContain(
+            `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src vscode-webview://mock-csp-source data: blob:; style-src vscode-webview://mock-csp-source 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src vscode-webview://mock-csp-source;">`
+        );
+        expect(html).toContain(`<script nonce="${nonce}" src="`);
+        expect(html.trim().endsWith('</html>')).toBe(true);
+    });
+
+    test('should escape HTML/script-breaking characters in inline KAKIDASH_OPTIONS and sanitize nodeWidth', async () => {
+        (vscode.workspace.getConfiguration as jest.Mock).mockReturnValueOnce({
+            get: jest.fn((key: string, def?: unknown) => {
+                if (key === 'style.rootNode.color') {
+                    return '</script><script>alert(1)&>';
+                }
+                if (key === 'nodeWidth') {
+                    return Number.NaN;
+                }
+                return def;
+            })
+        });
+
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+        const html = webviewPanel.webview.html;
+        expect(html).not.toContain('</script><script>alert(1)');
+        expect(html).toContain('\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u0026\\u003e');
+        expect(html).toContain('maxNodeWidth: 300');
+    });
+
+    test('should reject path traversal and unsafe filenames in saveImages while writing safe filenames', async () => {
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        try {
+            const panel = new MindMapPanel(context);
+            await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+            const imagesPayload: Record<string, string> = {};
+            imagesPayload['../evil.png'] = 'data:image/png;base64,AQID';
+            imagesPayload['subdir/evil.png'] = 'data:image/png;base64,AQID';
+            imagesPayload['..\\evil.png'] = 'data:image/png;base64,AQID';
+            imagesPayload['/etc/passwd'] = 'data:image/png;base64,AQID';
+            imagesPayload['..'] = 'data:image/png;base64,AQID';
+            imagesPayload['.'] = 'data:image/png;base64,AQID';
+            imagesPayload['bad\0name.png'] = 'data:image/png;base64,AQID';
+            imagesPayload['valid.png'] = 'data:image/png;base64,AQID';
+
+            await receiveMessageHandler?.({
+                type: 'change',
+                text: JSON.stringify({ nodeData: { id: 'root', topic: 'Images', children: [] } }, null, 2),
+                images: imagesPayload
+            });
+            await new Promise((r) => setTimeout(r, 0));
+
+            expect(vscode.workspace.fs.writeFile).toHaveBeenCalledTimes(1);
+            expect(vscode.workspace.fs.writeFile).toHaveBeenCalledWith(
+                expect.objectContaining({ fsPath: '/workspace/test_images/valid.png' }),
+                expect.anything()
+            );
+            expect(warnSpy).toHaveBeenCalledTimes(7);
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });
