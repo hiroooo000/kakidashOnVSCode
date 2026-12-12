@@ -6,6 +6,7 @@ jest.mock('kakidash', () => {
     let eventListeners: { [key: string]: Function } = {};
 
     return {
+        // eslint-disable-next-line @typescript-eslint/naming-convention
         Kakidash: jest.fn().mockImplementation(() => {
             eventListeners = {};
             return {

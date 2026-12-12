@@ -6,6 +6,7 @@ tsconfig.json
 tsconfig.jest.json
 jest.config.js
 webpack.config.js
+eslint.config.mjs
 turbo.json
 .github/**
 .agent/**
