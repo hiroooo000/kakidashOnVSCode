@@ -45,16 +45,15 @@ export class LegacyMigrator {
             if (needsMigration) {
                 const fileName = path.basename(document.uri.fsPath);
                 const baseName = path.basename(document.uri.fsPath, path.extname(document.uri.fsPath));
-
-                if (baseName.endsWith('_copy')) {
-                    // Already a copy but still has legacy properties; proceed to ensure a working file.
-                }
-
-                const message = `「${fileName}」は旧バージョンの形式、または埋め込み画像を含んでいます。データの安全な移行のため、新しい形式のコピー「${baseName}_copy.mindmap」を作成して開きます。`;
-                vscode.window.showInformationMessage(message);
-
                 const dir = path.dirname(document.uri.fsPath);
-                const newUri = vscode.Uri.file(path.join(dir, `${baseName}_copy.mindmap`));
+                const newUri = await this.resolveUniqueCopyUri(dir, baseName);
+                const targetFileName = path.basename(newUri.fsPath);
+
+                const isJapanese = vscode.env.language?.toLowerCase().startsWith('ja');
+                const message = isJapanese
+                    ? `「${fileName}」は旧バージョンの形式、または埋め込み画像を含んでいます。データの安全な移行のため、新しい形式のコピー「${targetFileName}」を作成して開きます。`
+                    : `"${fileName}" uses a legacy format or contains embedded images. Creating and opening a migrated copy "${targetFileName}" to preserve your original file.`;
+                vscode.window.showInformationMessage(message);
 
                 const extractedImages: Record<string, string> = {};
                 const extractCounter = { val: 1 };
@@ -77,6 +76,34 @@ export class LegacyMigrator {
         }
 
         return false;
+    }
+
+    private async fileExists(uri: vscode.Uri): Promise<boolean> {
+        if (typeof vscode.workspace.fs.stat !== 'function') {
+            return false;
+        }
+        try {
+            await vscode.workspace.fs.stat(uri);
+            return true;
+        } catch {
+            return false;
+        }
+    }
+
+    private async resolveUniqueCopyUri(dir: string, baseName: string): Promise<vscode.Uri> {
+        const firstCandidate = vscode.Uri.file(path.join(dir, `${baseName}_copy.mindmap`));
+        if (!(await this.fileExists(firstCandidate))) {
+            return firstCandidate;
+        }
+
+        for (let index = 2; index <= 1000; index += 1) {
+            const candidate = vscode.Uri.file(path.join(dir, `${baseName}_copy_${index}.mindmap`));
+            if (!(await this.fileExists(candidate))) {
+                return candidate;
+            }
+        }
+
+        return vscode.Uri.file(path.join(dir, `${baseName}_copy_${Date.now()}.mindmap`));
     }
 
     private hasLegacyImageProperty(node: unknown): boolean {

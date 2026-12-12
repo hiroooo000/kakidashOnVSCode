@@ -31,6 +31,7 @@ jest.mock('vscode', () => {
         window: {
             registerCustomEditorProvider: jest.fn().mockReturnValue({ dispose: jest.fn() }),
             showInformationMessage: jest.fn(),
+            showWarningMessage: jest.fn(),
             showOpenDialog: jest.fn(),
             showSaveDialog: jest.fn(),
             showErrorMessage: jest.fn()
@@ -524,5 +525,44 @@ describe('MindMapPanel', () => {
         } finally {
             warnSpy.mockRestore();
         }
+    });
+
+    test('should forward notify messages to corresponding vscode.window notification methods', async () => {
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+        await receiveMessageHandler?.({ type: 'notify', message: 'Info msg', level: 'info' });
+        await receiveMessageHandler?.({ type: 'notify', message: 'Warn msg', level: 'warning' });
+        await receiveMessageHandler?.({ type: 'notify', message: 'Error msg', level: 'error' });
+
+        expect(vscode.window.showInformationMessage).toHaveBeenCalledWith('Info msg');
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledWith('Warn msg');
+        expect(vscode.window.showErrorMessage).toHaveBeenCalledWith('Error msg');
+    });
+
+    test('should handle request-confirm with modal dialog and localized confirm button', async () => {
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+        (vscode.window.showWarningMessage as jest.Mock).mockResolvedValueOnce('OK');
+        await receiveMessageHandler?.({ type: 'request-confirm', requestId: 'c1', message: 'Replace mindmap?' });
+
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledWith('Replace mindmap?', { modal: true }, 'OK');
+        expect(webviewPanel.webview.postMessage).toHaveBeenCalledWith({
+            type: 'confirm-response',
+            requestId: 'c1',
+            confirmed: true
+        });
+
+        (vscode.env as unknown as { language: string }).language = 'ja';
+        (vscode.window.showWarningMessage as jest.Mock).mockResolvedValueOnce(undefined);
+        await receiveMessageHandler?.({ type: 'request-confirm', requestId: 'c2', message: '置き換えますか？' });
+
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledWith('置き換えますか？', { modal: true }, 'はい');
+        expect(webviewPanel.webview.postMessage).toHaveBeenCalledWith({
+            type: 'confirm-response',
+            requestId: 'c2',
+            confirmed: false
+        });
     });
 });

@@ -1,4 +1,6 @@
-import type { MindMapStyles } from 'kakidash';
+import type { MindMapStyles, NotificationType } from 'kakidash';
+
+export type { NotificationType };
 
 export type HostToWebviewMessage =
     | {
@@ -15,6 +17,11 @@ export type HostToWebviewMessage =
         type: 'import-response';
         requestId: string;
         data: ArrayBuffer | null;
+    }
+    | {
+        type: 'confirm-response';
+        requestId: string;
+        confirmed: boolean;
     };
 
 export type WebviewToHostMessage =
@@ -46,6 +53,16 @@ export type WebviewToHostMessage =
         data: ArrayBuffer | string;
         filename?: string;
         format: string;
+    }
+    | {
+        type: 'notify';
+        message: string;
+        level: NotificationType;
+    }
+    | {
+        type: 'request-confirm';
+        requestId: string;
+        message: string;
     };
 
 export interface WebviewApi {
@@ -55,7 +72,8 @@ export interface WebviewApi {
 const HOST_TO_WEBVIEW_TYPES = new Set<string>([
     'update',
     'settings',
-    'import-response'
+    'import-response',
+    'confirm-response'
 ]);
 
 const WEBVIEW_TO_HOST_TYPES = new Set<string>([
@@ -65,7 +83,9 @@ const WEBVIEW_TO_HOST_TYPES = new Set<string>([
     'request-redo',
     'clipboard-write',
     'request-import',
-    'request-export'
+    'request-export',
+    'notify',
+    'request-confirm'
 ]);
 
 /**

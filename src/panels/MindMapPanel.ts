@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { getNonce } from './getNonce';
 import { getKakidashStyles } from '../Configuration';
 import { isSemanticallyEqualJson } from '../shared/jsonUtils';
-import { HostToWebviewMessage, isWebviewToHostMessage } from '../shared/messages';
+import { HostToWebviewMessage, NotificationType, isWebviewToHostMessage } from '../shared/messages';
 import { ImageStorageService } from './ImageStorageService';
 import { LegacyMigrator } from './LegacyMigrator';
 
@@ -178,8 +178,52 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 case 'request-export':
                     await this.handleExportRequest(e.data, document, e.format);
                     return;
+                case 'notify':
+                    this.handleNotify(e.message, e.level);
+                    return;
+                case 'request-confirm':
+                    await this.handleConfirmRequest(webviewPanel.webview, e.requestId, e.message);
+                    return;
             }
         });
+    }
+
+    private handleNotify(message: string, level: NotificationType): void {
+        switch (level) {
+            case 'error':
+                vscode.window.showErrorMessage(message);
+                return;
+            case 'warning':
+                vscode.window.showWarningMessage(message);
+                return;
+            case 'info':
+            default:
+                vscode.window.showInformationMessage(message);
+                return;
+        }
+    }
+
+    private async handleConfirmRequest(
+        webview: vscode.Webview,
+        requestId: string,
+        message: string
+    ): Promise<void> {
+        try {
+            const okLabel = vscode.env.language?.toLowerCase().startsWith('ja') ? 'はい' : 'OK';
+            const selection = await vscode.window.showWarningMessage(message, { modal: true }, okLabel);
+            this.postMessage(webview, {
+                type: 'confirm-response',
+                requestId,
+                confirmed: selection === okLabel
+            });
+        } catch (error) {
+            console.error('Error handling confirm request:', error);
+            this.postMessage(webview, {
+                type: 'confirm-response',
+                requestId,
+                confirmed: false
+            });
+        }
     }
 
     private postMessage(webview: vscode.Webview, message: HostToWebviewMessage): Thenable<boolean> {
