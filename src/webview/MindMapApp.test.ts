@@ -961,4 +961,57 @@ describe('MindMapApp', () => {
             }
         });
     });
+
+    describe('NotificationHandler integration', () => {
+        test('should forward notify calls and resolve confirm requests via VS Code messaging', async () => {
+            const mockVscode = { postMessage: jest.fn() };
+            app = new MindMapApp(container, {}, undefined, mockVscode);
+
+            const kakidashOptions = (Kakidash as jest.Mock).mock.calls[0][1];
+            expect(kakidashOptions.notificationHandler).toBeDefined();
+
+            kakidashOptions.notificationHandler.notify('Export failed', 'error');
+            expect(mockVscode.postMessage).toHaveBeenCalledWith({
+                type: 'notify',
+                message: 'Export failed',
+                level: 'error'
+            });
+
+            kakidashOptions.notificationHandler.notify('Saved');
+            expect(mockVscode.postMessage).toHaveBeenCalledWith({
+                type: 'notify',
+                message: 'Saved',
+                level: 'info'
+            });
+
+            const confirmPromise = kakidashOptions.notificationHandler.confirm('Replace existing mindmap?');
+            const confirmCall = mockVscode.postMessage.mock.calls.find(
+                (call: Array<{ type: string }>) => call[0].type === 'request-confirm'
+            );
+            expect(confirmCall).toBeDefined();
+            const requestId = confirmCall[0].requestId;
+            expect(confirmCall[0].message).toBe('Replace existing mindmap?');
+
+            window.dispatchEvent(new MessageEvent('message', {
+                data: {
+                    type: 'confirm-response',
+                    requestId,
+                    confirmed: true
+                }
+            }));
+
+            await expect(confirmPromise).resolves.toBe(true);
+        });
+
+        test('should resolve pending confirm requests with false on dispose()', async () => {
+            const mockVscode = { postMessage: jest.fn() };
+            app = new MindMapApp(container, {}, undefined, mockVscode);
+            const kakidashOptions = (Kakidash as jest.Mock).mock.calls[0][1];
+
+            const confirmPromise = kakidashOptions.notificationHandler.confirm('Replace?');
+            app.dispose();
+
+            await expect(confirmPromise).resolves.toBe(false);
+        });
+    });
 });

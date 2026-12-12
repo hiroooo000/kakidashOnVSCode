@@ -1,4 +1,4 @@
-import { Kakidash, MindMapData, KakidashOptions, FileHandler } from 'kakidash';
+import { Kakidash, MindMapData, KakidashOptions, FileHandler, NotificationHandler, NotificationType } from 'kakidash';
 import { isSemanticallyEqualJson } from '../shared/jsonUtils';
 import { WebviewApi, isHostToWebviewMessage } from '../shared/messages';
 
@@ -13,6 +13,7 @@ export class MindMapApp {
     private lastSentText: string | null = null;
     private vscode: WebviewApi | undefined;
     private pendingRequests: Map<string, (value: ArrayBuffer | string | null) => void> = new Map();
+    private pendingConfirmRequests: Map<string, (confirmed: boolean) => void> = new Map();
     private myMemoryImageMap: Record<string, string> = {};
     private activeTimers: Set<ReturnType<typeof setTimeout>> = new Set();
 
@@ -51,17 +52,25 @@ export class MindMapApp {
 
         this.vscode = vscode;
 
-        // Create FileHandler if vscode API is available
+        // Create FileHandler and NotificationHandler if vscode API is available
         const fileHandler: FileHandler | undefined = vscode ? {
             onImportFile: this.handleImportFile.bind(this),
             onExportFile: this.handleExportFile.bind(this)
         } : undefined;
+        const notificationHandler: Partial<NotificationHandler> | undefined = vscode
+            ? {
+                notify: (message: string, type: NotificationType = 'info') => this.handleNotify(message, type),
+                confirm: (message: string) => this.handleConfirm(message),
+                ...options.notificationHandler
+            }
+            : options.notificationHandler;
 
         // Initialize Kakidash with fileHandler option; delegate undo/redo history to VS Code when connected
         this.board = new Kakidash(container, {
             ...options,
             ...(vscode ? { maxHistorySize: options.maxHistorySize ?? 0 } : {}),
             fileHandler,
+            notificationHandler,
             // @ts-ignore: getImage might be missing in older type definitions
             getImage: (ref: string) => this.myMemoryImageMap[ref]
         });
@@ -140,6 +149,11 @@ export class MindMapApp {
             resolve(null);
         }
         this.pendingRequests.clear();
+
+        for (const resolve of this.pendingConfirmRequests.values()) {
+            resolve(false);
+        }
+        this.pendingConfirmRequests.clear();
 
         if (this.board && typeof this.board.destroy === 'function') {
             this.board.destroy();
@@ -374,6 +388,32 @@ export class MindMapApp {
         });
     }
 
+    private handleNotify(message: string, level: NotificationType = 'info'): void {
+        if (this.isDisposed || !this.vscode) {
+            return;
+        }
+        this.vscode.postMessage({
+            type: 'notify',
+            message,
+            level
+        });
+    }
+
+    private handleConfirm(message: string): Promise<boolean> {
+        if (this.isDisposed || !this.vscode) {
+            return Promise.resolve(false);
+        }
+        const requestId = this.generateRequestId();
+        this.vscode.postMessage({
+            type: 'request-confirm',
+            requestId,
+            message
+        });
+        return new Promise((resolve) => {
+            this.pendingConfirmRequests.set(requestId, resolve);
+        });
+    }
+
     /**
      * Handle messages from extension
      */
@@ -387,6 +427,12 @@ export class MindMapApp {
             if (resolve) {
                 resolve(message.data);
                 this.pendingRequests.delete(message.requestId);
+            }
+        } else if (message.type === 'confirm-response' && message.requestId) {
+            const resolve = this.pendingConfirmRequests.get(message.requestId);
+            if (resolve) {
+                resolve(Boolean(message.confirmed));
+                this.pendingConfirmRequests.delete(message.requestId);
             }
         }
     }

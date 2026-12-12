@@ -23,9 +23,13 @@ jest.mock('vscode', () => {
         },
         workspace: {
             fs: {
+                stat: jest.fn().mockRejectedValue(new Error('ENOENT')),
                 writeFile: jest.fn().mockResolvedValue(undefined),
                 createDirectory: jest.fn().mockResolvedValue(undefined)
             }
+        },
+        env: {
+            language: 'en'
         },
         commands: {
             executeCommand: jest.fn().mockResolvedValue(undefined)
@@ -51,6 +55,8 @@ describe('LegacyMigrator', () => {
 
     beforeEach(() => {
         jest.clearAllMocks();
+        (vscode.env as unknown as { language: string }).language = 'en';
+        (vscode.workspace.fs.stat as jest.Mock).mockRejectedValue(new Error('ENOENT'));
         imageStorage = new ImageStorageService();
         migrator = new LegacyMigrator(imageStorage);
     });
@@ -115,5 +121,60 @@ describe('LegacyMigrator', () => {
         expect(child.imageRef).toBe('img_1.png');
         expect(child.thumbnail).toBe('data:image/png;base64,AQID');
         expect(child['_needsThumbnailFix']).toBe(true);
+    });
+
+    test('should display English message by default and Japanese message when vscode language starts with ja', async () => {
+        const legacy = JSON.stringify({ id: 'root', topic: 'Legacy Root', children: [] });
+
+        await migrator.checkAndMigrateLegacyFormat(createDocument(legacy));
+        expect(vscode.window.showInformationMessage).toHaveBeenLastCalledWith(
+            '"legacy.mindmap" uses a legacy format or contains embedded images. Creating and opening a migrated copy "legacy_copy.mindmap" to preserve your original file.'
+        );
+
+        (vscode.env as unknown as { language: string }).language = 'ja';
+        await migrator.checkAndMigrateLegacyFormat(createDocument(legacy));
+        expect(vscode.window.showInformationMessage).toHaveBeenLastCalledWith(
+            '「legacy.mindmap」は旧バージョンの形式、または埋め込み画像を含んでいます。データの安全な移行のため、新しい形式のコピー「legacy_copy.mindmap」を作成して開きます。'
+        );
+    });
+
+    test('should increment copy suffix when *_copy.mindmap already exists to avoid overwriting', async () => {
+        (vscode.workspace.fs.stat as jest.Mock).mockImplementation((uri: { fsPath: string }) => {
+            if (
+                uri.fsPath === '/workspace/legacy_copy.mindmap' ||
+                uri.fsPath === '/workspace/legacy_copy_2.mindmap'
+            ) {
+                return Promise.resolve({ type: 1 });
+            }
+            return Promise.reject(new Error('ENOENT'));
+        });
+
+        const saveSpy = jest.spyOn(imageStorage, 'saveImages').mockResolvedValue(undefined);
+        const legacyWithImage = JSON.stringify({
+            nodeData: {
+                id: 'root',
+                topic: 'Root',
+                children: [{ id: 'c1', topic: '', image: 'data:image/png;base64,AQID' }]
+            }
+        });
+
+        const result = await migrator.checkAndMigrateLegacyFormat(createDocument(legacyWithImage));
+
+        expect(result).toBe(true);
+        expect(saveSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ fsPath: '/workspace/legacy_copy_3.mindmap' }),
+            expect.anything()
+        );
+        expect(vscode.workspace.fs.writeFile).toHaveBeenCalledWith(
+            expect.objectContaining({ fsPath: '/workspace/legacy_copy_3.mindmap' }),
+            expect.anything()
+        );
+        expect(vscode.commands.executeCommand).toHaveBeenCalledWith(
+            'vscode.open',
+            expect.objectContaining({ fsPath: '/workspace/legacy_copy_3.mindmap' })
+        );
+        expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
+            expect.stringContaining('legacy_copy_3.mindmap')
+        );
     });
 });
