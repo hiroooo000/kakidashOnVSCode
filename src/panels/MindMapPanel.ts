@@ -7,7 +7,11 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
     public static register(context: vscode.ExtensionContext): vscode.Disposable {
         const provider = new MindMapPanel(context);
-        const providerRegistration = vscode.window.registerCustomEditorProvider(MindMapPanel.viewType, provider);
+        const providerRegistration = vscode.window.registerCustomEditorProvider(
+            MindMapPanel.viewType,
+            provider,
+            { webviewOptions: { retainContextWhenHidden: true } }
+        );
         return providerRegistration;
     }
 
@@ -41,16 +45,34 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         webviewPanel.webview.html = this.getHtmlForWebview(webviewPanel.webview, document);
 
         let lastKnownText = document.getText();
+        let queuedTargetText = lastKnownText;
+        let activeEditCount = 0;
+        const pendingEditTexts: string[] = [];
+        const knownWebviewImageRefs = new Set<string>();
+        const savedDiskImageRefs = new Set<string>();
+        let editQueue: Promise<void> = Promise.resolve();
 
         // Listen for changes to the document (though we are focused on read-only for now or initial load)
         const changeDocumentSubscription = vscode.workspace.onDidChangeTextDocument(e => {
             if (e.document.uri.toString() === document.uri.toString()) {
-                const currentText = document.getText();
-                if (this.normalizeLineEndings(currentText) === this.normalizeLineEndings(lastKnownText)) {
+                if (e.contentChanges.length === 0) {
                     return;
                 }
+                const currentText = document.getText();
+                if (this.isSemanticallyEqualJson(currentText, lastKnownText)) {
+                    lastKnownText = currentText;
+                    return;
+                }
+                if (activeEditCount > 0) {
+                    const pendingIndex = pendingEditTexts.findIndex(t => this.isSemanticallyEqualJson(currentText, t));
+                    if (pendingIndex !== -1) {
+                        pendingEditTexts.splice(0, pendingIndex + 1);
+                        return;
+                    }
+                }
                 lastKnownText = currentText;
-                this.updateWebview(webviewPanel.webview, document);
+                queuedTargetText = currentText;
+                this.updateWebview(webviewPanel.webview, document, knownWebviewImageRefs, savedDiskImageRefs);
             }
         });
 
@@ -69,7 +91,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         // Add save listener for cleanup
         const saveListener = vscode.workspace.onDidSaveTextDocument(doc => {
             if (doc.uri.toString() === document.uri.toString()) {
-                this.cleanupUnusedImages(doc);
+                this.cleanupUnusedImages(doc, savedDiskImageRefs);
             }
         });
 
@@ -81,15 +103,64 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             switch (e.type) {
                 case 'client:ready':
                     this.updateSettings(webviewPanel.webview);
-                    await this.updateWebview(webviewPanel.webview, document);
+                    knownWebviewImageRefs.clear();
+                    await this.updateWebview(webviewPanel.webview, document, knownWebviewImageRefs, savedDiskImageRefs);
                     return;
-                case 'change':
-                    if (this.normalizeLineEndings(lastKnownText) !== this.normalizeLineEndings(e.text)) {
-                        lastKnownText = e.text;
-                        await this.updateTextDocument(document, e.text);
+                case 'change': {
+                    if (e.images && typeof e.images === 'object') {
+                        for (const ref of Object.keys(e.images)) {
+                            knownWebviewImageRefs.add(ref);
+                        }
                     }
-                    if (e.images) {
-                        await this.saveImages(document.uri, e.images);
+                    const shouldApplyText = !this.isSemanticallyEqualJson(queuedTargetText, e.text);
+                    if (shouldApplyText) {
+                        queuedTargetText = e.text;
+                        pendingEditTexts.push(e.text);
+                        activeEditCount += 1;
+                    }
+                    editQueue = editQueue
+                        .then(async () => {
+                            if (shouldApplyText) {
+                                try {
+                                    lastKnownText = e.text;
+                                    await this.updateTextDocument(document, e.text);
+                                } finally {
+                                    activeEditCount -= 1;
+                                    if (activeEditCount === 0) {
+                                        pendingEditTexts.length = 0;
+                                    }
+                                }
+                            }
+                            if (e.images && Object.keys(e.images).length > 0) {
+                                await this.saveImages(document.uri, e.images, savedDiskImageRefs);
+                            }
+                        })
+                        .catch(err => {
+                            console.error('Failed to apply text document edit:', err);
+                        });
+                    return;
+                }
+                case 'request-undo':
+                    editQueue = editQueue
+                        .then(async () => {
+                            await vscode.commands.executeCommand('undo');
+                        })
+                        .catch(err => {
+                            console.error('Failed to execute undo:', err);
+                        });
+                    return;
+                case 'request-redo':
+                    editQueue = editQueue
+                        .then(async () => {
+                            await vscode.commands.executeCommand('redo');
+                        })
+                        .catch(err => {
+                            console.error('Failed to execute redo:', err);
+                        });
+                    return;
+                case 'clipboard-write':
+                    if (typeof e.text === 'string') {
+                        await vscode.env.clipboard.writeText(e.text);
                     }
                     return;
                 case 'request-import':
@@ -104,6 +175,40 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
     private normalizeLineEndings(text: string): string {
         return text.replace(/\r\n/g, '\n');
+    }
+
+    private isSemanticallyEqualJson(a: string, b: string): boolean {
+        if (a === b) {
+            return true;
+        }
+        const normA = a.includes('\r') ? this.normalizeLineEndings(a) : a;
+        const normB = b.includes('\r') ? this.normalizeLineEndings(b) : b;
+        if (normA === normB || normA.trim() === normB.trim()) {
+            return true;
+        }
+        if (
+            !normA.includes('\\u') &&
+            !normB.includes('\\u') &&
+            this.countNonWhitespace(normA) !== this.countNonWhitespace(normB)
+        ) {
+            return false;
+        }
+        try {
+            return JSON.stringify(JSON.parse(normA)) === JSON.stringify(JSON.parse(normB));
+        } catch {
+            return false;
+        }
+    }
+
+    private countNonWhitespace(text: string): number {
+        let count = 0;
+        for (let i = 0; i < text.length; i += 1) {
+            const code = text.charCodeAt(i);
+            if (code !== 32 && code !== 10 && code !== 13 && code !== 9) {
+                count += 1;
+            }
+        }
+        return count;
     }
 
     private updateTextDocument(document: vscode.TextDocument, text: string) {
@@ -127,6 +232,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         const config = vscode.workspace.getConfiguration('kakidash');
         const nodeWidth = config.get<number>('nodeWidth', 300);
         const customStyles = getKakidashStyles(config);
+        const locale = vscode.env.language?.toLowerCase().startsWith('ja') ? 'ja' : 'en';
 
         // Use a nonce to whitelist which scripts can be run
         const nonce = getNonce();
@@ -142,16 +248,6 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                     body { margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; background-color: var(--vscode-editor-background, white); }
                     #mindmap-container { width: 100%; height: 100%; outline: none; }
                     .mindmap-node { width: max-content; }
-                    
-                    /* Improve visibility of the editing textarea in dark/high-contrast mode */
-                    body.vscode-dark textarea {
-                        color: var(--vscode-input-foreground, #ffffff) !important;
-                        background-color: var(--vscode-input-background, #333333) !important;
-                    }
-                    body.vscode-high-contrast textarea {
-                        color: var(--vscode-input-foreground, #ffffff) !important;
-                        background-color: var(--vscode-input-background, #000000) !important;
-                    }
                 </style>
             </head>
             <body>
@@ -159,7 +255,8 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 <script nonce="${nonce}">
                     window.KAKIDASH_OPTIONS = {
                         maxNodeWidth: ${nodeWidth},
-                        customStyles: ${JSON.stringify(customStyles)}
+                        customStyles: ${JSON.stringify(customStyles)},
+                        locale: ${JSON.stringify(locale)}
                     };
                 </script>
                 <script nonce="${nonce}" src="${scriptUri}"></script>
@@ -179,8 +276,13 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         });
     }
 
-    private async updateWebview(webview: vscode.Webview, document: vscode.TextDocument) {
-        const images = await this.readImages(document.uri);
+    private async updateWebview(
+        webview: vscode.Webview,
+        document: vscode.TextDocument,
+        knownWebviewImageRefs?: Set<string>,
+        savedDiskImageRefs?: Set<string>
+    ) {
+        const images = await this.readImages(document.uri, knownWebviewImageRefs, savedDiskImageRefs);
         webview.postMessage({
             type: 'update',
             text: document.getText(),
@@ -188,7 +290,11 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         });
     }
 
-    private async saveImages(uri: vscode.Uri, images: Record<string, string>) {
+    private async saveImages(
+        uri: vscode.Uri,
+        images: Record<string, string>,
+        savedDiskImageRefs?: Set<string>
+    ) {
         const dir = path.dirname(uri.fsPath);
         const name = path.basename(uri.fsPath, path.extname(uri.fsPath));
         const imagesDir = vscode.Uri.file(path.join(dir, `${name}_images`));
@@ -198,6 +304,9 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
         // Save new/updated images
         for (const [ref, base64Data] of Object.entries(images)) {
+            if (savedDiskImageRefs?.has(ref)) {
+                continue;
+            }
             const filePath = vscode.Uri.joinPath(imagesDir, ref);
             
             // Handle both data URL and raw base64
@@ -213,6 +322,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 const buffer = Buffer.from(base64, 'base64');
                 if (buffer.length > 0) {
                     await vscode.workspace.fs.writeFile(filePath, buffer);
+                    savedDiskImageRefs?.add(ref);
                 } else {
                     console.warn(`Generated buffer for ${ref} is empty, skipping.`);
                 }
@@ -222,7 +332,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         }
     }
 
-    public async cleanupUnusedImages(document: vscode.TextDocument) {
+    public async cleanupUnusedImages(document: vscode.TextDocument, savedDiskImageRefs?: Set<string>) {
         const dir = path.dirname(document.uri.fsPath);
         const name = path.basename(document.uri.fsPath, path.extname(document.uri.fsPath));
         const imagesDir = vscode.Uri.file(path.join(dir, `${name}_images`));
@@ -242,6 +352,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                     if (!usedRefs.has(fileName)) {
                         const filePath = vscode.Uri.joinPath(imagesDir, fileName);
                         await vscode.workspace.fs.delete(filePath);
+                        savedDiskImageRefs?.delete(fileName);
                     }
                 }
             }
@@ -250,7 +361,11 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         }
     }
 
-    private async readImages(uri: vscode.Uri): Promise<Record<string, string>> {
+    private async readImages(
+        uri: vscode.Uri,
+        excludeRefs?: Set<string>,
+        diskCache?: Set<string>
+    ): Promise<Record<string, string>> {
         const dir = path.dirname(uri.fsPath);
         const name = path.basename(uri.fsPath, path.extname(uri.fsPath));
         const imagesDir = vscode.Uri.file(path.join(dir, `${name}_images`));
@@ -260,17 +375,23 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             const files = await vscode.workspace.fs.readDirectory(imagesDir);
             for (const [fileName, fileType] of files) {
                 if (fileType === vscode.FileType.File) {
+                    diskCache?.add(fileName);
+                    if (excludeRefs?.has(fileName)) {
+                        continue;
+                    }
                     const filePath = vscode.Uri.joinPath(imagesDir, fileName);
                     const content = await vscode.workspace.fs.readFile(filePath);
                     const base64 = Buffer.from(content).toString('base64');
                     
                     // Detect mime type from extension
                     const ext = path.extname(fileName).toLowerCase().slice(1);
-                    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 
-                                 ext === 'gif' ? 'image/gif' : 
-                                 ext === 'svg' ? 'image/svg+xml' : 'image/png';
+                    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
+                                 ext === 'gif' ? 'image/gif' :
+                                 ext === 'svg' ? 'image/svg+xml' :
+                                 ext === 'webp' ? 'image/webp' : 'image/png';
                     
                     images[fileName] = `data:${mime};base64,${base64}`;
+                    excludeRefs?.add(fileName);
                 }
             }
         } catch (e) {
@@ -453,7 +574,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             webview.postMessage({
                 type: 'import-response',
                 requestId,
-                data: fileData.buffer
+                data: fileData.buffer.slice(fileData.byteOffset, fileData.byteOffset + fileData.byteLength)
             });
         } catch (error) {
             console.error('Error handling import request:', error);
@@ -482,7 +603,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                 filters['PNG Files'] = ['png'];
             } else if (format === 'svg') {
                 filters['SVG Files'] = ['svg'];
-            } else if (format === 'markdown') {
+            } else if (format === 'markdown' || format === 'md') {
                 filters['Markdown Files'] = ['md'];
                 extension = 'md';
             }

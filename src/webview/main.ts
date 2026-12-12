@@ -14,32 +14,63 @@ declare global {
     }
 }
 
+function showErrorBanner(message: string): void {
+    let banner = document.getElementById('kakidash-error-banner');
+    let messageEl: HTMLElement;
+
+    if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'kakidash-error-banner';
+        banner.style.position = 'fixed';
+        banner.style.top = '0';
+        banner.style.left = '0';
+        banner.style.right = '0';
+        banner.style.zIndex = '9999';
+        banner.style.background = '#b91c1c';
+        banner.style.color = '#ffffff';
+        banner.style.padding = '12px 40px 12px 16px';
+        banner.style.maxHeight = '40vh';
+        banner.style.overflow = 'auto';
+        banner.style.whiteSpace = 'pre-wrap';
+        banner.style.boxShadow = '0 2px 8px rgba(0, 0, 0, 0.3)';
+
+        messageEl = document.createElement('div');
+        messageEl.className = 'kakidash-error-message';
+        banner.appendChild(messageEl);
+
+        const closeButton = document.createElement('button');
+        closeButton.type = 'button';
+        closeButton.textContent = '×';
+        closeButton.setAttribute('aria-label', 'Close error message');
+        closeButton.style.position = 'absolute';
+        closeButton.style.top = '8px';
+        closeButton.style.right = '10px';
+        closeButton.style.background = 'transparent';
+        closeButton.style.border = 'none';
+        closeButton.style.color = '#ffffff';
+        closeButton.style.fontSize = '18px';
+        closeButton.style.cursor = 'pointer';
+        closeButton.addEventListener('click', () => {
+            banner?.remove();
+        });
+        banner.appendChild(closeButton);
+
+        document.body.appendChild(banner);
+    } else {
+        messageEl = banner.querySelector('.kakidash-error-message') as HTMLElement;
+    }
+
+    if (messageEl) {
+        messageEl.innerText = message;
+    }
+}
+
 window.addEventListener('error', (event) => {
-    const errorDiv = document.createElement('div');
-    errorDiv.style.position = 'absolute';
-    errorDiv.style.top = '0';
-    errorDiv.style.left = '0';
-    errorDiv.style.zIndex = '9999';
-    errorDiv.style.background = 'red';
-    errorDiv.style.color = 'white';
-    errorDiv.style.padding = '20px';
-    errorDiv.style.whiteSpace = 'pre-wrap';
-    errorDiv.innerText = 'Error: ' + event.message + '\n' + (event.error?.stack || '');
-    document.body.appendChild(errorDiv);
+    showErrorBanner('Error: ' + event.message + '\n' + (event.error?.stack || ''));
 });
 
 window.addEventListener('unhandledrejection', (event) => {
-    const errorDiv = document.createElement('div');
-    errorDiv.style.position = 'absolute';
-    errorDiv.style.top = '0';
-    errorDiv.style.left = '0';
-    errorDiv.style.zIndex = '9999';
-    errorDiv.style.background = 'red';
-    errorDiv.style.color = 'white';
-    errorDiv.style.padding = '20px';
-    errorDiv.style.whiteSpace = 'pre-wrap';
-    errorDiv.innerText = 'Unhandled Rejection: ' + event.reason?.message + '\n' + (event.reason?.stack || '');
-    document.body.appendChild(errorDiv);
+    showErrorBanner('Unhandled Rejection: ' + event.reason?.message + '\n' + (event.reason?.stack || ''));
 });
 
 const vscode = acquireVsCodeApi();
