@@ -1,8 +1,17 @@
+import type { MindMapStyles } from 'kakidash';
+
 export interface ConfigurationProvider {
     get<T>(section: string, defaultValue?: T): T | undefined;
 }
 
-export function getKakidashStyles(config: ConfigurationProvider): any {
+export type ResolvedMindMapStyles = MindMapStyles & {
+    rootNode: NonNullable<MindMapStyles['rootNode']>;
+    childNode: NonNullable<MindMapStyles['childNode']>;
+    connection: NonNullable<MindMapStyles['connection']>;
+    canvas: NonNullable<MindMapStyles['canvas']>;
+};
+
+export function getKakidashStyles(config: ConfigurationProvider): ResolvedMindMapStyles {
     const get = <T>(key: string, def: T) => config.get<T>(key, def) ?? def;
 
     const rootNodeBorder = [

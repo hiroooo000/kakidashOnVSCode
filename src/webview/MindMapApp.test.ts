@@ -25,7 +25,8 @@ jest.mock('kakidash', () => {
                 setMaxNodeWidth: jest.fn(),
                 updateGlobalStyles: jest.fn(),
                 getRoot: jest.fn().mockReturnValue(null),
-                getSelectedNodeId: jest.fn().mockReturnValue(null)
+                getSelectedNodeId: jest.fn().mockReturnValue(null),
+                destroy: jest.fn()
             };
         })
     };
@@ -912,6 +913,52 @@ describe('MindMapApp', () => {
             }), {});
 
             expect(getImageFn('img1.png')).toBe('data:image/png;base64,FIRST');
+        });
+    });
+
+    describe('dispose()', () => {
+        test('should remove listeners, cancel pending timers, resolve pending requests, and destroy board idempotently', async () => {
+            const mockVscode = { postMessage: jest.fn() };
+            app = new MindMapApp(container, {}, undefined, mockVscode);
+            const board = app.getBoard()!;
+            const kakidashOptions = (Kakidash as jest.Mock).mock.calls[0][1];
+
+            // Start an unresolved import request
+            const importPromise = kakidashOptions.fileHandler.onImportFile('xmind');
+
+            // Trigger a pending refocus timer via loadData
+            jest.useFakeTimers();
+            try {
+                await app.loadData(JSON.stringify({
+                    nodeData: { id: 'root', topic: 'Root', children: [] }
+                }));
+
+                const focusSpy = jest.spyOn(container, 'focus');
+                focusSpy.mockClear();
+
+                app.dispose();
+
+                // Pending import request must resolve to null
+                await expect(importPromise).resolves.toBeNull();
+
+                // Pending timer must not fire focus after dispose
+                jest.runAllTimers();
+                expect(focusSpy).not.toHaveBeenCalled();
+
+                // Window listeners removed: focus and keydown after dispose should do nothing
+                window.dispatchEvent(new Event('focus'));
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true }));
+                expect(focusSpy).not.toHaveBeenCalled();
+                expect(mockVscode.postMessage).not.toHaveBeenCalledWith({ type: 'request-undo' });
+
+                // Board destroyed once and getBoard cleared; second dispose is a no-op
+                expect(board.destroy).toHaveBeenCalledTimes(1);
+                expect(app.getBoard()).toBeUndefined();
+                app.dispose();
+                expect(board.destroy).toHaveBeenCalledTimes(1);
+            } finally {
+                jest.useRealTimers();
+            }
         });
     });
 });

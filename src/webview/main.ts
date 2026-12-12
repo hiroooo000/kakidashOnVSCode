@@ -1,11 +1,11 @@
 import { MindMapApp } from './MindMapApp';
 import { KakidashOptions } from 'kakidash';
+import { WebviewApi, isHostToWebviewMessage } from '../shared/messages';
 
 // VSCode API definition
-declare function acquireVsCodeApi(): {
-    postMessage(message: any): void;
-    getState(): any;
-    setState(state: any): void;
+declare function acquireVsCodeApi(): WebviewApi & {
+    getState(): unknown;
+    setState(state: unknown): void;
 };
 
 declare global {
@@ -88,7 +88,10 @@ if (container) {
     }, vscode);
 
     // Handle messages from the extension
-    window.addEventListener('message', async event => {
+    const handleWindowMessage = async (event: MessageEvent): Promise<void> => {
+        if (!isHostToWebviewMessage(event.data)) {
+            return;
+        }
         const message = event.data;
         switch (message.type) {
             case 'update':
@@ -101,6 +104,12 @@ if (container) {
                 });
                 return;
         }
+    };
+    window.addEventListener('message', handleWindowMessage);
+
+    window.addEventListener('unload', () => {
+        window.removeEventListener('message', handleWindowMessage);
+        app.dispose();
     });
 
     // Notify the extension that we are ready to receive data

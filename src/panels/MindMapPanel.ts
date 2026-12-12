@@ -1,7 +1,11 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { getNonce } from './getNonce';
 import { getKakidashStyles } from '../Configuration';
-import * as path from 'path';
+import { isSemanticallyEqualJson } from '../shared/jsonUtils';
+import { HostToWebviewMessage, isWebviewToHostMessage } from '../shared/messages';
+import { ImageStorageService } from './ImageStorageService';
+import { LegacyMigrator } from './LegacyMigrator';
 
 export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
@@ -18,7 +22,9 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
     private static readonly viewType = 'kakidash.mindmap';
 
     constructor(
-        private readonly context: vscode.ExtensionContext
+        private readonly context: vscode.ExtensionContext,
+        private readonly imageStorage: ImageStorageService = new ImageStorageService(),
+        private readonly legacyMigrator: LegacyMigrator = new LegacyMigrator(imageStorage)
     ) { }
 
     public async resolveCustomTextEditor(
@@ -28,7 +34,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
     ): Promise<void> {
 
         // Check for legacy format and migrate if necessary
-        const migrated = await this.checkAndMigrateLegacyFormat(document);
+        const migrated = await this.legacyMigrator.checkAndMigrateLegacyFormat(document);
         if (migrated) {
             // Migration happened and new file is opened, we can still load the current one
             // but the user will likely switch to the new one.
@@ -58,12 +64,12 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                     return;
                 }
                 const currentText = document.getText();
-                if (this.isSemanticallyEqualJson(currentText, lastKnownText)) {
+                if (isSemanticallyEqualJson(currentText, lastKnownText)) {
                     lastKnownText = currentText;
                     return;
                 }
                 if (activeEditCount > 0) {
-                    const pendingIndex = pendingEditTexts.findIndex(t => this.isSemanticallyEqualJson(currentText, t));
+                    const pendingIndex = pendingEditTexts.findIndex(t => isSemanticallyEqualJson(currentText, t));
                     if (pendingIndex !== -1) {
                         pendingEditTexts.splice(0, pendingIndex + 1);
                         return;
@@ -98,7 +104,11 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             saveListener.dispose();
         });
 
-        webviewPanel.webview.onDidReceiveMessage(async e => {
+        webviewPanel.webview.onDidReceiveMessage(async (rawMessage: unknown) => {
+            if (!isWebviewToHostMessage(rawMessage)) {
+                return;
+            }
+            const e = rawMessage;
             switch (e.type) {
                 case 'client:ready':
                     this.updateSettings(webviewPanel.webview);
@@ -111,7 +121,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                             knownWebviewImageRefs.add(ref);
                         }
                     }
-                    const shouldApplyText = !this.isSemanticallyEqualJson(queuedTargetText, e.text);
+                    const shouldApplyText = !isSemanticallyEqualJson(queuedTargetText, e.text);
                     if (shouldApplyText) {
                         queuedTargetText = e.text;
                         pendingEditTexts.push(e.text);
@@ -131,7 +141,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
                                 }
                             }
                             if (e.images && Object.keys(e.images).length > 0) {
-                                await this.saveImages(document.uri, e.images, savedDiskImageRefs);
+                                await this.imageStorage.saveImages(document.uri, e.images, savedDiskImageRefs);
                             }
                         })
                         .catch(err => {
@@ -172,42 +182,8 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         });
     }
 
-    private normalizeLineEndings(text: string): string {
-        return text.replace(/\r\n/g, '\n');
-    }
-
-    private isSemanticallyEqualJson(a: string, b: string): boolean {
-        if (a === b) {
-            return true;
-        }
-        const normA = a.includes('\r') ? this.normalizeLineEndings(a) : a;
-        const normB = b.includes('\r') ? this.normalizeLineEndings(b) : b;
-        if (normA === normB || normA.trim() === normB.trim()) {
-            return true;
-        }
-        if (
-            !normA.includes('\\u') &&
-            !normB.includes('\\u') &&
-            this.countNonWhitespace(normA) !== this.countNonWhitespace(normB)
-        ) {
-            return false;
-        }
-        try {
-            return JSON.stringify(JSON.parse(normA)) === JSON.stringify(JSON.parse(normB));
-        } catch {
-            return false;
-        }
-    }
-
-    private countNonWhitespace(text: string): number {
-        let count = 0;
-        for (let i = 0; i < text.length; i += 1) {
-            const code = text.charCodeAt(i);
-            if (code !== 32 && code !== 10 && code !== 13 && code !== 9) {
-                count += 1;
-            }
-        }
-        return count;
+    private postMessage(webview: vscode.Webview, message: HostToWebviewMessage): Thenable<boolean> {
+        return webview.postMessage(message);
     }
 
     private updateTextDocument(document: vscode.TextDocument, text: string) {
@@ -234,26 +210,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
             .replace(/\u2029/g, '\\u2029');
     }
 
-    /**
-     * Validates that an image filename is a plain single file name confined to the target images directory.
-     */
-    private isSafeImageFileName(ref: string, imagesDirPath: string): boolean {
-        if (!ref || typeof ref !== 'string' || ref === '.' || ref === '..') {
-            return false;
-        }
-        if (/[/\\\0]/.test(ref)) {
-            return false;
-        }
-        if (path.basename(ref) !== ref || path.win32.basename(ref) !== ref) {
-            return false;
-        }
-        const resolvedDir = path.resolve(imagesDirPath);
-        const resolvedFile = path.resolve(resolvedDir, ref);
-        const dirPrefix = resolvedDir.endsWith(path.sep) ? resolvedDir : resolvedDir + path.sep;
-        return resolvedFile.startsWith(dirPrefix);
-    }
-
-    private getHtmlForWebview(webview: vscode.Webview, document: vscode.TextDocument): string {
+    private getHtmlForWebview(webview: vscode.Webview, _document: vscode.TextDocument): string {
         // Local path to main script run in the webview
         const scriptPathOnDisk = vscode.Uri.joinPath(this.context.extensionUri, 'dist', 'webview.js');
         const scriptUri = webview.asWebviewUri(scriptPathOnDisk);
@@ -302,7 +259,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         const nodeWidth = config.get<number>('nodeWidth', 300);
         const customStyles = getKakidashStyles(config);
 
-        webview.postMessage({
+        this.postMessage(webview, {
             type: 'settings',
             nodeWidth: nodeWidth,
             customStyles: customStyles
@@ -315,262 +272,16 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
         knownWebviewImageRefs?: Set<string>,
         savedDiskImageRefs?: Set<string>
     ) {
-        const images = await this.readImages(document.uri, knownWebviewImageRefs, savedDiskImageRefs);
-        webview.postMessage({
+        const images = await this.imageStorage.readImages(document.uri, knownWebviewImageRefs, savedDiskImageRefs);
+        this.postMessage(webview, {
             type: 'update',
             text: document.getText(),
             images: images
         });
     }
 
-    private async saveImages(
-        uri: vscode.Uri,
-        images: Record<string, string>,
-        savedDiskImageRefs?: Set<string>
-    ) {
-        const dir = path.dirname(uri.fsPath);
-        const name = path.basename(uri.fsPath, path.extname(uri.fsPath));
-        const imagesDir = vscode.Uri.file(path.join(dir, `${name}_images`));
-
-        // Create directory if it doesn't exist
-        await vscode.workspace.fs.createDirectory(imagesDir);
-
-        // Save new/updated images
-        for (const [ref, base64Data] of Object.entries(images)) {
-            if (!this.isSafeImageFileName(ref, imagesDir.fsPath)) {
-                console.warn(`Skipping unsafe image filename: ${ref}`);
-                continue;
-            }
-            if (savedDiskImageRefs?.has(ref)) {
-                continue;
-            }
-            const filePath = vscode.Uri.joinPath(imagesDir, ref);
-            
-            // Handle both data URL and raw base64
-            const commaIndex = base64Data.indexOf(',');
-            const base64 = commaIndex !== -1 ? base64Data.substring(commaIndex + 1) : base64Data;
-            
-            if (!base64 || base64.trim() === '') {
-                console.warn(`Skipping empty image data for ${ref}`);
-                continue;
-            }
-
-            try {
-                const buffer = Buffer.from(base64, 'base64');
-                if (buffer.length > 0) {
-                    await vscode.workspace.fs.writeFile(filePath, buffer);
-                    savedDiskImageRefs?.add(ref);
-                } else {
-                    console.warn(`Generated buffer for ${ref} is empty, skipping.`);
-                }
-            } catch (e) {
-                console.error(`Failed to save image ${ref}:`, e);
-            }
-        }
-    }
-
     public async cleanupUnusedImages(document: vscode.TextDocument, savedDiskImageRefs?: Set<string>) {
-        const dir = path.dirname(document.uri.fsPath);
-        const name = path.basename(document.uri.fsPath, path.extname(document.uri.fsPath));
-        const imagesDir = vscode.Uri.file(path.join(dir, `${name}_images`));
-
-        try {
-            const text = document.getText();
-            const usedRefs = new Set<string>();
-            const refRegex = /"(?:image|thumbnail)Ref":\s*"([^"]+)"/g;
-            let match;
-            while ((match = refRegex.exec(text)) !== null) {
-                usedRefs.add(match[1]);
-            }
-
-            const files = await vscode.workspace.fs.readDirectory(imagesDir);
-            for (const [fileName, fileType] of files) {
-                if (fileType === vscode.FileType.File) {
-                    if (!usedRefs.has(fileName)) {
-                        const filePath = vscode.Uri.joinPath(imagesDir, fileName);
-                        await vscode.workspace.fs.delete(filePath);
-                        savedDiskImageRefs?.delete(fileName);
-                    }
-                }
-            }
-        } catch (e) {
-            // Directory might not exist or other error, ignore
-        }
-    }
-
-    private async readImages(
-        uri: vscode.Uri,
-        excludeRefs?: Set<string>,
-        diskCache?: Set<string>
-    ): Promise<Record<string, string>> {
-        const dir = path.dirname(uri.fsPath);
-        const name = path.basename(uri.fsPath, path.extname(uri.fsPath));
-        const imagesDir = vscode.Uri.file(path.join(dir, `${name}_images`));
-
-        const images: Record<string, string> = {};
-        try {
-            const files = await vscode.workspace.fs.readDirectory(imagesDir);
-            for (const [fileName, fileType] of files) {
-                if (fileType === vscode.FileType.File) {
-                    diskCache?.add(fileName);
-                    if (excludeRefs?.has(fileName)) {
-                        continue;
-                    }
-                    const filePath = vscode.Uri.joinPath(imagesDir, fileName);
-                    const content = await vscode.workspace.fs.readFile(filePath);
-                    const base64 = Buffer.from(content).toString('base64');
-                    
-                    // Detect mime type from extension
-                    const ext = path.extname(fileName).toLowerCase().slice(1);
-                    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' :
-                                 ext === 'gif' ? 'image/gif' :
-                                 ext === 'svg' ? 'image/svg+xml' :
-                                 ext === 'webp' ? 'image/webp' : 'image/png';
-                    
-                    images[fileName] = `data:${mime};base64,${base64}`;
-                    excludeRefs?.add(fileName);
-                }
-            }
-        } catch (e) {
-            // Directory not found is fine, return empty map
-        }
-        return images;
-    }
-
-    private async checkAndMigrateLegacyFormat(document: vscode.TextDocument): Promise<boolean> {
-        const text = document.getText();
-        if (!text.trim()) {
-            return false;
-        }
-
-        try {
-            const parsed = JSON.parse(text);
-            let needsMigration = false;
-            let dataToMigrate = parsed;
-
-            // 1. Check for missing nodeData wrapper (Primary indicator of legacy format)
-            if (!parsed.nodeData) {
-                needsMigration = true;
-                dataToMigrate = { nodeData: parsed };
-            }
-
-            // 2. Check for legacy 'image' property (embedded high-res images)
-            // We only trigger structural migration if 'image' exists. 
-            // 'thumbnail' is kept in JSON for display, so we don't trigger migration based on it.
-            if (this.hasLegacyImageProperty(dataToMigrate.nodeData)) {
-                needsMigration = true;
-            }
-
-            if (needsMigration) {
-                const fileName = path.basename(document.uri.fsPath);
-                const baseName = path.basename(document.uri.fsPath, path.extname(document.uri.fsPath));
-                
-                // Avoid migrating a file that is already a copy if we can help it, 
-                // but primarily the 'image' property check above prevents the loop.
-                if (baseName.endsWith('_copy')) {
-                    // If it's already a copy but still has legacy properties, 
-                    // we might want to migrate it in-place instead of creating _copy_copy
-                    // but for now, let's just proceed to ensure the user gets a working file.
-                }
-
-                const message = `「${fileName}」は旧バージョンの形式、または埋め込み画像を含んでいます。データの安全な移行のため、新しい形式のコピー「${baseName}_copy.mindmap」を作成して開きます。`;
-                vscode.window.showInformationMessage(message);
-
-                const dir = path.dirname(document.uri.fsPath);
-                const newUri = vscode.Uri.file(path.join(dir, `${baseName}_copy.mindmap`));
-
-                // Save extracted images to the sidecar folder for the NEW file
-                const extractedImages: Record<string, string> = {};
-                const extractCounter = { val: 1 };
-                this.extractImagesFromJson(dataToMigrate.nodeData, extractedImages, extractCounter);
-
-                if (Object.keys(extractedImages).length > 0) {
-                    await this.saveImages(newUri, extractedImages);
-                }
-
-                // Write the migrated JSON to the new file
-                const encoder = new TextEncoder();
-                const uint8Array = encoder.encode(JSON.stringify(dataToMigrate, null, 2));
-                await vscode.workspace.fs.writeFile(newUri, uint8Array);
-
-                // Open the newly created file
-                await vscode.commands.executeCommand('vscode.open', newUri);
-
-                return true;
-            }
-        } catch (e) {
-            // Not a JSON or invalid, ignore
-        }
-
-        return false;
-    }
-
-    private hasLegacyImageProperty(node: any): boolean {
-        if (!node || typeof node !== 'object') {
-            return false;
-        }
-
-        // If it has legacy 'image' field (base64), it needs migration
-        if (node.image && typeof node.image === 'string' && node.image.startsWith('data:')) {
-            return true;
-        }
-
-        // Recurse children
-        if (node.children && Array.isArray(node.children)) {
-            return node.children.some((child: any) => this.hasLegacyImageProperty(child));
-        }
-
-        return false;
-    }
-
-    private extractImagesFromJson(node: any, images: Record<string, string>, counter: { val: number }): boolean {
-        if (!node || typeof node !== 'object') {
-            return false;
-        }
-
-        let found = false;
-
-        // Extract image if it's base64
-        if (node.image && typeof node.image === 'string' && node.image.startsWith('data:')) {
-            const match = node.image.match(/^data:image\/(\w+);base64,/);
-            const ext = match ? match[1] : 'png';
-            const ref = `img_${counter.val++}.${ext}`;
-            
-            images[ref] = node.image;
-            node.imageRef = ref;
-
-            // If thumbnail is missing, keep a copy of the image as thumbnail for display
-            // (In a real app we'd resize it, but for migration we keep it to ensure display)
-            if (!node.thumbnail) {
-                node.thumbnail = node.image;
-                // Mark for thumbnail fix in webview
-                (node as any)._needsThumbnailFix = true;
-            }
-
-            delete node.image;
-            found = true;
-        }
-
-        // Handle thumbnail: 
-        // If it's a base64, we usually keep it in JSON for fast node rendering.
-        // But if it's huge, we might want to extract it.
-        // For now, let's ensure it's present for display.
-        if (node.thumbnail && typeof node.thumbnail === 'string' && node.thumbnail.startsWith('data:')) {
-            found = true;
-            // We DON'T delete thumbnail from JSON because kakidash 0.3.2 
-            // likely uses it for the node display and doesn't support thumbnailRef.
-        }
-
-        // Recurse into children
-        if (node.children && Array.isArray(node.children)) {
-            for (const child of node.children) {
-                if (this.extractImagesFromJson(child, images, counter)) {
-                    found = true;
-                }
-            }
-        }
-
-        return found;
+        await this.imageStorage.cleanupUnusedImages(document, savedDiskImageRefs);
     }
 
     /**
@@ -596,7 +307,7 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
             if (!fileUris || fileUris.length === 0) {
                 // User cancelled
-                webview.postMessage({
+                this.postMessage(webview, {
                     type: 'import-response',
                     requestId,
                     data: null
@@ -606,16 +317,18 @@ export class MindMapPanel implements vscode.CustomTextEditorProvider {
 
             // Read file content
             const fileData = await vscode.workspace.fs.readFile(fileUris[0]);
+            const arrayBuffer = new ArrayBuffer(fileData.byteLength);
+            new Uint8Array(arrayBuffer).set(fileData);
 
             // Send response to webview
-            webview.postMessage({
+            this.postMessage(webview, {
                 type: 'import-response',
                 requestId,
-                data: fileData.buffer.slice(fileData.byteOffset, fileData.byteOffset + fileData.byteLength)
+                data: arrayBuffer
             });
         } catch (error) {
             console.error('Error handling import request:', error);
-            webview.postMessage({
+            this.postMessage(webview, {
                 type: 'import-response',
                 requestId,
                 data: null

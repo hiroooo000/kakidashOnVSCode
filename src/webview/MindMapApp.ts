@@ -1,9 +1,6 @@
 import { Kakidash, MindMapData, KakidashOptions, FileHandler } from 'kakidash';
-
-// VSCode API type
-interface VSCodeAPI {
-    postMessage(message: any): void;
-}
+import { isSemanticallyEqualJson } from '../shared/jsonUtils';
+import { WebviewApi, isHostToWebviewMessage } from '../shared/messages';
 
 export class MindMapApp {
     private static wrappedClipboards = new WeakSet<object>();
@@ -11,17 +8,42 @@ export class MindMapApp {
     private isSyncing = true;
     private pendingChangeEmit = false;
     private hasLoadedOnce = false;
+    private isDisposed = false;
     private selectedNodeId: string | null = null;
     private lastSentText: string | null = null;
-    private vscode: VSCodeAPI | undefined;
-    private pendingRequests: Map<string, (value: any) => void> = new Map();
+    private vscode: WebviewApi | undefined;
+    private pendingRequests: Map<string, (value: ArrayBuffer | string | null) => void> = new Map();
     private myMemoryImageMap: Record<string, string> = {};
+    private activeTimers: Set<ReturnType<typeof setTimeout>> = new Set();
+
+    private readonly boundHandleMessage = (event: MessageEvent): void => {
+        this.handleMessage(event);
+    };
+
+    private readonly boundHandleUndoRedoKeydown = (event: KeyboardEvent): void => {
+        this.handleUndoRedoKeydown(event);
+    };
+
+    private readonly boundHandleWindowFocus = (): void => {
+        if (!this.isDisposed && !this.isEditingOrDialogOpen()) {
+            this.container.focus();
+        }
+    };
+
+    private readonly boundHandleContainerFocusIn = (e: FocusEvent): void => {
+        const target = e.target as HTMLElement | null;
+        if (target && target.tagName === 'TEXTAREA') {
+            const selectedNode = this.container.querySelector('.mindmap-node[data-selected="true"]') as HTMLElement | null;
+            const computedColor = selectedNode ? window.getComputedStyle(selectedNode).color : '';
+            (target as HTMLTextAreaElement).style.color = computedColor || 'var(--vscode-input-foreground, inherit)';
+        }
+    };
 
     constructor(
         private container: HTMLElement,
         options: KakidashOptions = {},
         private onChange?: (text: string, images?: Record<string, string>) => void,
-        vscode?: VSCodeAPI
+        vscode?: WebviewApi
     ) {
         if (!container) {
             throw new Error('Container element not found');
@@ -46,14 +68,14 @@ export class MindMapApp {
 
         // Set up message listener, undo/redo forwarding, and clipboard fallback for VSCode Webview
         if (vscode) {
-            window.addEventListener('message', this.handleMessage.bind(this));
-            window.addEventListener('keydown', this.handleUndoRedoKeydown.bind(this), true);
+            window.addEventListener('message', this.boundHandleMessage);
+            window.addEventListener('keydown', this.boundHandleUndoRedoKeydown, true);
             this.installClipboardFallback(vscode);
         }
 
         if (this.onChange) {
             this.board.on('model:change', () => {
-                if (this.isSyncing || this.pendingChangeEmit) {
+                if (this.isDisposed || this.isSyncing || this.pendingChangeEmit) {
                     return;
                 }
                 this.pendingChangeEmit = true;
@@ -72,7 +94,7 @@ export class MindMapApp {
 
         // Re-focus container when a node is deleted to maintain keyboard navigation
         this.board.on('node:remove', () => {
-            setTimeout(() => {
+            this.scheduleTimeout(() => {
                 if (
                     !this.isEditingOrDialogOpen() &&
                     (document.activeElement === document.body || !this.container.contains(document.activeElement))
@@ -83,24 +105,59 @@ export class MindMapApp {
         });
 
         // Ensure textarea text color matches the selected node when editing starts
-        this.container.addEventListener('focusin', (e: FocusEvent) => {
-            const target = e.target as HTMLElement | null;
-            if (target && target.tagName === 'TEXTAREA') {
-                const selectedNode = this.container.querySelector('.mindmap-node[data-selected="true"]') as HTMLElement | null;
-                const computedColor = selectedNode ? window.getComputedStyle(selectedNode).color : '';
-                (target as HTMLTextAreaElement).style.color = computedColor || 'var(--vscode-input-foreground, inherit)';
-            }
-        });
+        this.container.addEventListener('focusin', this.boundHandleContainerFocusIn);
 
         // Ensure container can be focused
         this.container.focus();
 
         // Re-focus when window gets focus (e.g. switching tabs back) unless editing/dialog is active
-        window.addEventListener('focus', () => {
-            if (!this.isEditingOrDialogOpen()) {
-                this.container.focus();
+        window.addEventListener('focus', this.boundHandleWindowFocus);
+    }
+
+    /**
+     * Releases event listeners, pending timers, unresolved requests, and the underlying Kakidash board.
+     */
+    public dispose(): void {
+        if (this.isDisposed) {
+            return;
+        }
+        this.isDisposed = true;
+        this.pendingChangeEmit = false;
+
+        if (this.vscode) {
+            window.removeEventListener('message', this.boundHandleMessage);
+            window.removeEventListener('keydown', this.boundHandleUndoRedoKeydown, true);
+        }
+        window.removeEventListener('focus', this.boundHandleWindowFocus);
+        this.container.removeEventListener('focusin', this.boundHandleContainerFocusIn);
+
+        for (const timer of this.activeTimers) {
+            clearTimeout(timer);
+        }
+        this.activeTimers.clear();
+
+        for (const resolve of this.pendingRequests.values()) {
+            resolve(null);
+        }
+        this.pendingRequests.clear();
+
+        if (this.board && typeof this.board.destroy === 'function') {
+            this.board.destroy();
+        }
+        this.board = undefined;
+    }
+
+    private scheduleTimeout(callback: () => void, delayMs: number): void {
+        if (this.isDisposed) {
+            return;
+        }
+        const timer = setTimeout(() => {
+            this.activeTimers.delete(timer);
+            if (!this.isDisposed) {
+                callback();
             }
-        });
+        }, delayMs);
+        this.activeTimers.add(timer);
     }
 
     public updateOptions(options: KakidashOptions): void {
@@ -126,11 +183,11 @@ export class MindMapApp {
      * Handles empty or invalid JSON by loading a default root node.
      */
     public async loadData(text: string, images?: Record<string, string>): Promise<void> {
-        this.isSyncing = true;
-        if (!this.board) {
+        if (this.isDisposed || !this.board) {
             return;
         }
-        if (this.lastSentText !== null && this.isSemanticallyEqualJson(text, this.lastSentText)) {
+        this.isSyncing = true;
+        if (this.lastSentText !== null && isSemanticallyEqualJson(text, this.lastSentText)) {
             this.isSyncing = false;
             return;
         }
@@ -202,7 +259,7 @@ export class MindMapApp {
                 const changed = await this.ensureThumbnails(data.nodeData, this.myMemoryImageMap);
                 if (changed) {
                     // Trigger a change after loadData finishes to save the new thumbnails
-                    setTimeout(() => {
+                    this.scheduleTimeout(() => {
                         const updatedData = this.board?.getData();
                         const allUpdatedImages = this.board?.getImages();
                         if (updatedData && this.onChange) {
@@ -249,7 +306,7 @@ export class MindMapApp {
         }
 
         // Ensure focus after loading new data unless editing or a modal dialog is open
-        setTimeout(() => {
+        this.scheduleTimeout(() => {
             if (!this.isEditingOrDialogOpen()) {
                 this.container.focus();
             }
@@ -321,8 +378,10 @@ export class MindMapApp {
      * Handle messages from extension
      */
     private handleMessage(event: MessageEvent): void {
+        if (!isHostToWebviewMessage(event.data)) {
+            return;
+        }
         const message = event.data;
-
         if (message.type === 'import-response' && message.requestId) {
             const resolve = this.pendingRequests.get(message.requestId);
             if (resolve) {
@@ -382,50 +441,12 @@ export class MindMapApp {
         return changed;
     }
 
-    private normalizeLineEndings(text: string): string {
-        return text.replace(/\r\n/g, '\n');
-    }
-
-    private isSemanticallyEqualJson(a: string, b: string): boolean {
-        if (a === b) {
-            return true;
-        }
-        const normA = a.includes('\r') ? this.normalizeLineEndings(a) : a;
-        const normB = b.includes('\r') ? this.normalizeLineEndings(b) : b;
-        if (normA === normB || normA.trim() === normB.trim()) {
-            return true;
-        }
-        if (
-            !normA.includes('\\u') &&
-            !normB.includes('\\u') &&
-            this.countNonWhitespace(normA) !== this.countNonWhitespace(normB)
-        ) {
-            return false;
-        }
-        try {
-            return JSON.stringify(JSON.parse(normA)) === JSON.stringify(JSON.parse(normB));
-        } catch {
-            return false;
-        }
-    }
-
-    private countNonWhitespace(text: string): number {
-        let count = 0;
-        for (let i = 0; i < text.length; i += 1) {
-            const code = text.charCodeAt(i);
-            if (code !== 32 && code !== 10 && code !== 13 && code !== 9) {
-                count += 1;
-            }
-        }
-        return count;
-    }
-
     private flushPendingChange(): void {
         if (!this.pendingChangeEmit) {
             return;
         }
         this.pendingChangeEmit = false;
-        if (this.isSyncing || !this.board || !this.onChange) {
+        if (this.isDisposed || this.isSyncing || !this.board || !this.onChange) {
             return;
         }
         const data = this.board.getData();
@@ -478,7 +499,7 @@ export class MindMapApp {
         return document.querySelector('[data-kakidash-dialog]') !== null;
     }
 
-    private installClipboardFallback(vscode: VSCodeAPI): void {
+    private installClipboardFallback(vscode: WebviewApi): void {
         if (typeof navigator === 'undefined') {
             return;
         }
