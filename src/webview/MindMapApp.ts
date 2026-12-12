@@ -35,17 +35,19 @@ export class MindMapApp {
             onExportFile: this.handleExportFile.bind(this)
         } : undefined;
 
-        // Initialize Kakidash with fileHandler option
+        // Initialize Kakidash with fileHandler option; delegate undo/redo history to VS Code when connected
         this.board = new Kakidash(container, {
             ...options,
+            ...(vscode ? { maxHistorySize: options.maxHistorySize ?? 0 } : {}),
             fileHandler,
             // @ts-ignore: getImage might be missing in older type definitions
             getImage: (ref: string) => this.myMemoryImageMap[ref]
         });
 
-        // Set up message listener and clipboard fallback for VSCode Webview
+        // Set up message listener, undo/redo forwarding, and clipboard fallback for VSCode Webview
         if (vscode) {
             window.addEventListener('message', this.handleMessage.bind(this));
+            window.addEventListener('keydown', this.handleUndoRedoKeydown.bind(this), true);
             this.installClipboardFallback(vscode);
         }
 
@@ -58,25 +60,7 @@ export class MindMapApp {
                 // Defer reading state by a microtask so synchronous follow-up calls
                 // (e.g., removeNode calling selectNode(parentId) after deleteNode) settle first.
                 queueMicrotask(() => {
-                    if (!this.pendingChangeEmit) {
-                        return;
-                    }
-                    this.pendingChangeEmit = false;
-                    if (this.isSyncing || !this.board || !this.onChange) {
-                        return;
-                    }
-                    const data = this.board.getData();
-                    const allImages = this.board.getImages();
-                    if (data) {
-                        const sanitizedData = this.sanitizeSelection(data);
-                        const referencedImages = this.filterReferencedImages(
-                            sanitizedData.nodeData ?? sanitizedData,
-                            allImages
-                        );
-                        const text = JSON.stringify(sanitizedData, null, 2);
-                        this.lastSentText = text;
-                        this.onChange(text, referencedImages);
-                    }
+                    this.flushPendingChange();
                 });
             });
         }
@@ -151,8 +135,8 @@ export class MindMapApp {
             return;
         }
         this.pendingChangeEmit = false;
-        if (images) {
-            this.myMemoryImageMap = images;
+        if (images && Object.keys(images).length > 0) {
+            this.myMemoryImageMap = { ...this.myMemoryImageMap, ...images };
         }
         try {
             let parsed: any;
@@ -200,24 +184,22 @@ export class MindMapApp {
                 };
             }
 
-            if (images) {
-                this.myMemoryImageMap = images;
-                
+            if (images && Object.keys(images).length > 0) {
                 // Explicitly sync images to the internal image store.
                 // In kakidash 0.3.2, the constructor's getImage callback may not be correctly used
                 // for zoomed views if the store is empty.
                 const anyBoard = this.board as any;
                 const store = anyBoard?.controller?.imageStore;
                 if (store && typeof store.addImage === 'function') {
-                    for (const [ref, data] of Object.entries(images)) {
-                        store.addImage(ref, data);
+                    for (const [ref, imgData] of Object.entries(images)) {
+                        store.addImage(ref, imgData);
                     }
                 }
             }
-            
-            // Fix legacy thumbnails if needed
-            if (images) {
-                const changed = await this.ensureThumbnails(data.nodeData, images);
+
+            // Fix legacy thumbnails only when _needsThumbnailFix flags exist
+            if (this.hasThumbnailFixFlag(data.nodeData) && Object.keys(this.myMemoryImageMap).length > 0) {
+                const changed = await this.ensureThumbnails(data.nodeData, this.myMemoryImageMap);
                 if (changed) {
                     // Trigger a change after loadData finishes to save the new thumbnails
                     setTimeout(() => {
@@ -237,18 +219,21 @@ export class MindMapApp {
                 }
             }
 
-            let prevIds: Set<string> | null = null;
-            let prevParentMap: Map<string, string | null> | null = null;
+            let prevInfo: {
+                ids: Set<string>;
+                order: string[];
+                parentMap: Map<string, string | null>;
+                signatures: Map<string, string>;
+            } | null = null;
             let prevSelectedId: string | null = null;
             if (this.hasLoadedOnce) {
-                const prevRoot = typeof this.board.getRoot === 'function' ? this.board.getRoot() : null;
+                const prevRoot =
+                    (typeof this.board.getRoot === 'function' ? this.board.getRoot() : null) ??
+                    (typeof this.board.getData === 'function' ? this.board.getData()?.nodeData : null);
                 if (prevRoot && typeof prevRoot === 'object') {
-                    const collectedIds = new Set<string>();
-                    const collectedParents = new Map<string, string | null>();
-                    this.collectTreeStructure(prevRoot, null, collectedIds, collectedParents);
-                    if (collectedIds.size > 0) {
-                        prevIds = collectedIds;
-                        prevParentMap = collectedParents;
+                    const collected = this.collectBfsTreeInfo(prevRoot);
+                    if (collected.ids.size > 0) {
+                        prevInfo = collected;
                     }
                 }
                 prevSelectedId =
@@ -256,7 +241,8 @@ export class MindMapApp {
                     this.selectedNodeId;
             }
 
-            this.board.loadData(this.reconcileSelection(data, prevIds, prevParentMap, prevSelectedId));
+            this.board.loadData(this.reconcileSelection(data, prevInfo, prevSelectedId));
+            this.lastSentText = text;
             this.hasLoadedOnce = true;
         } finally {
             this.isSyncing = false;
@@ -353,6 +339,19 @@ export class MindMapApp {
         return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
     }
 
+    private hasThumbnailFixFlag(node: any): boolean {
+        if (!node || typeof node !== 'object') {
+            return false;
+        }
+        if (node._needsThumbnailFix && node.imageRef) {
+            return true;
+        }
+        if (Array.isArray(node.children)) {
+            return node.children.some((child: any) => this.hasThumbnailFixFlag(child));
+        }
+        return false;
+    }
+
     private async ensureThumbnails(node: any, images: Record<string, string>): Promise<boolean> {
         let changed = false;
 
@@ -388,15 +387,86 @@ export class MindMapApp {
     }
 
     private isSemanticallyEqualJson(a: string, b: string): boolean {
-        const normA = this.normalizeLineEndings(a);
-        const normB = this.normalizeLineEndings(b);
+        if (a === b) {
+            return true;
+        }
+        const normA = a.includes('\r') ? this.normalizeLineEndings(a) : a;
+        const normB = b.includes('\r') ? this.normalizeLineEndings(b) : b;
         if (normA === normB || normA.trim() === normB.trim()) {
             return true;
+        }
+        if (
+            !normA.includes('\\u') &&
+            !normB.includes('\\u') &&
+            this.countNonWhitespace(normA) !== this.countNonWhitespace(normB)
+        ) {
+            return false;
         }
         try {
             return JSON.stringify(JSON.parse(normA)) === JSON.stringify(JSON.parse(normB));
         } catch {
             return false;
+        }
+    }
+
+    private countNonWhitespace(text: string): number {
+        let count = 0;
+        for (let i = 0; i < text.length; i += 1) {
+            const code = text.charCodeAt(i);
+            if (code !== 32 && code !== 10 && code !== 13 && code !== 9) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    private flushPendingChange(): void {
+        if (!this.pendingChangeEmit) {
+            return;
+        }
+        this.pendingChangeEmit = false;
+        if (this.isSyncing || !this.board || !this.onChange) {
+            return;
+        }
+        const data = this.board.getData();
+        const allImages = this.board.getImages();
+        if (data) {
+            const sanitizedData = this.sanitizeSelection(data);
+            const referencedImages = this.filterReferencedImages(
+                sanitizedData.nodeData ?? sanitizedData,
+                allImages
+            );
+            const text = JSON.stringify(sanitizedData, null, 2);
+            this.lastSentText = text;
+            this.onChange(text, referencedImages);
+        }
+    }
+
+    private handleUndoRedoKeydown(e: KeyboardEvent): void {
+        if (!this.vscode || !this.board || !this.container.isConnected) {
+            return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (
+            (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) ||
+            this.isEditingOrDialogOpen()
+        ) {
+            return;
+        }
+        if (!(e.ctrlKey || e.metaKey) || e.altKey) {
+            return;
+        }
+        const key = e.key.toLowerCase();
+        if (key === 'z' && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.flushPendingChange();
+            this.vscode.postMessage({ type: 'request-undo' });
+        } else if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.flushPendingChange();
+            this.vscode.postMessage({ type: 'request-redo' });
         }
     }
 
@@ -493,65 +563,90 @@ export class MindMapApp {
         }
     }
 
-    private collectTreeStructure(
-        node: any,
-        parentId: string | null,
-        ids: Set<string>,
-        parentMap: Map<string, string | null>
-    ): void {
-        if (!node || typeof node !== 'object') {
-            return;
+    private normalizeNodeStyle(node: any): Record<string, unknown> | null {
+        if (!node.style || typeof node.style !== 'object') {
+            return null;
         }
-        const id = typeof node.id === 'string' ? node.id : null;
-        if (id) {
-            ids.add(id);
-            parentMap.set(id, parentId);
-        }
-        if (Array.isArray(node.children)) {
-            for (const child of node.children) {
-                this.collectTreeStructure(child, id ?? parentId, ids, parentMap);
-            }
-        }
-    }
-
-    private collectBfsOrder(rootNode: any): { ids: Set<string>; order: string[] } {
-        const ids = new Set<string>();
-        const order: string[] = [];
-        if (!rootNode || typeof rootNode !== 'object') {
-            return { ids, order };
-        }
-        const queue: any[] = [rootNode];
-        while (queue.length > 0) {
-            const current = queue.shift();
-            if (!current || typeof current !== 'object') {
+        const normalized: Record<string, unknown> = {};
+        const defaultFontSize = node.root || node.isRoot ? '24px' : '16px';
+        for (const [k, v] of Object.entries(node.style)) {
+            if (v === undefined || v === null || v === '') {
                 continue;
             }
-            if (typeof current.id === 'string') {
-                ids.add(current.id);
-                order.push(current.id);
+            if (k === 'fontSize' && v === defaultFontSize) {
+                continue;
             }
-            if (Array.isArray(current.children)) {
-                for (const child of current.children) {
-                    queue.push(child);
+            normalized[k] = v;
+        }
+        return Object.keys(normalized).length > 0 ? normalized : null;
+    }
+
+    private getNodeSignature(node: any): string {
+        return JSON.stringify([
+            node.topic ?? '',
+            node.icon ?? null,
+            Boolean(node.isFolded ?? node.presentation?.isFolded),
+            node.customWidth ?? node.presentation?.customWidth ?? null,
+            typeof node.thumbnail === 'string' ? node.thumbnail.length : null,
+            node.imageRef ?? null,
+            node.imageSize ?? null,
+            this.normalizeNodeStyle(node)
+        ]);
+    }
+
+    private collectBfsTreeInfo(rootNode: any): {
+        ids: Set<string>;
+        order: string[];
+        parentMap: Map<string, string | null>;
+        signatures: Map<string, string>;
+    } {
+        const ids = new Set<string>();
+        const order: string[] = [];
+        const parentMap = new Map<string, string | null>();
+        const signatures = new Map<string, string>();
+        if (!rootNode || typeof rootNode !== 'object') {
+            return { ids, order, parentMap, signatures };
+        }
+        const queue: Array<{ node: any; parentId: string | null }> = [{ node: rootNode, parentId: null }];
+        while (queue.length > 0) {
+            const { node, parentId } = queue.shift()!;
+            if (!node || typeof node !== 'object') {
+                continue;
+            }
+            const id = typeof node.id === 'string' ? node.id : null;
+            if (id) {
+                ids.add(id);
+                order.push(id);
+                parentMap.set(id, parentId);
+                signatures.set(id, this.getNodeSignature(node));
+            }
+            if (Array.isArray(node.children)) {
+                for (const child of node.children) {
+                    queue.push({ node: child, parentId: id ?? parentId });
                 }
             }
         }
-        return { ids, order };
+        return { ids, order, parentMap, signatures };
     }
 
     private reconcileSelection<T extends { nodeData?: any; selectedId?: string; selectedIds?: string[] }>(
         data: T,
-        prevIds: Set<string> | null,
-        prevParentMap: Map<string, string | null> | null,
+        prevInfo: {
+            ids: Set<string>;
+            order: string[];
+            parentMap: Map<string, string | null>;
+            signatures: Map<string, string>;
+        } | null,
         prevSelectedId: string | null
     ): T {
         const sanitized = this.sanitizeSelection(data);
-        if (!prevIds || !prevParentMap || !sanitized.nodeData) {
+        if (!prevInfo || !sanitized.nodeData) {
             return sanitized;
         }
 
-        const { ids: nextIds, order: nextOrder } = this.collectBfsOrder(sanitized.nodeData);
-        const addedId = nextOrder.find(id => !prevIds.has(id));
+        const nextInfo = this.collectBfsTreeInfo(sanitized.nodeData);
+
+        const addedId = nextInfo.order.find(id => !prevInfo.ids.has(id));
         if (addedId) {
             return {
                 ...sanitized,
@@ -560,24 +655,19 @@ export class MindMapApp {
             };
         }
 
-        if (prevSelectedId) {
-            if (nextIds.has(prevSelectedId)) {
-                return {
-                    ...sanitized,
-                    selectedId: prevSelectedId,
-                    selectedIds: [prevSelectedId]
-                };
-            }
-            let ancestor = prevParentMap.get(prevSelectedId) ?? null;
+        const removedId = prevInfo.order.find(id => !nextInfo.ids.has(id));
+        if (removedId) {
+            const startId = prevSelectedId && !nextInfo.ids.has(prevSelectedId) ? prevSelectedId : removedId;
+            let ancestor = prevInfo.parentMap.get(startId) ?? null;
             while (ancestor) {
-                if (nextIds.has(ancestor)) {
+                if (nextInfo.ids.has(ancestor)) {
                     return {
                         ...sanitized,
                         selectedId: ancestor,
                         selectedIds: [ancestor]
                     };
                 }
-                ancestor = prevParentMap.get(ancestor) ?? null;
+                ancestor = prevInfo.parentMap.get(ancestor) ?? null;
             }
             if (typeof sanitized.nodeData.id === 'string') {
                 return {
@@ -586,6 +676,25 @@ export class MindMapApp {
                     selectedIds: [sanitized.nodeData.id]
                 };
             }
+        }
+
+        const modifiedId = nextInfo.order.find(
+            id => prevInfo.signatures.has(id) && prevInfo.signatures.get(id) !== nextInfo.signatures.get(id)
+        );
+        if (modifiedId) {
+            return {
+                ...sanitized,
+                selectedId: modifiedId,
+                selectedIds: [modifiedId]
+            };
+        }
+
+        if (prevSelectedId && nextInfo.ids.has(prevSelectedId)) {
+            return {
+                ...sanitized,
+                selectedId: prevSelectedId,
+                selectedIds: [prevSelectedId]
+            };
         }
 
         return sanitized;

@@ -358,7 +358,7 @@ describe('MindMapApp', () => {
             }));
         });
 
-        test('should keep current selection when no nodes are added or removed (undo edit)', async () => {
+        test('should keep current selection when no nodes are added, removed, or modified', async () => {
             app = new MindMapApp(container);
             const board = app.getBoard()!;
 
@@ -368,7 +368,8 @@ describe('MindMapApp', () => {
 
             (board.getRoot as jest.Mock).mockReturnValue({
                 id: 'root',
-                children: [{ id: 'node-1', children: [] }]
+                topic: 'Root',
+                children: [{ id: 'node-1', topic: 'Same Topic', children: [] }]
             });
             (board.getSelectedNodeId as jest.Mock).mockReturnValue('node-1');
 
@@ -376,7 +377,7 @@ describe('MindMapApp', () => {
                 nodeData: {
                     id: 'root',
                     topic: 'Root',
-                    children: [{ id: 'node-1', topic: 'Reverted Topic', children: [] }]
+                    children: [{ id: 'node-1', topic: 'Same Topic', children: [] }]
                 },
                 selectedId: 'root',
                 selectedIds: ['root']
@@ -386,6 +387,230 @@ describe('MindMapApp', () => {
                 selectedId: 'node-1',
                 selectedIds: ['node-1']
             }));
+        });
+
+        test('should focus parent node when an image node is removed on undo even if another node was selected', async () => {
+            app = new MindMapApp(container);
+            const board = app.getBoard()!;
+
+            await app.loadData(JSON.stringify({
+                nodeData: { id: 'root', topic: 'Root', children: [] }
+            }));
+
+            (board.getRoot as jest.Mock).mockReturnValue({
+                id: 'root',
+                topic: 'Root',
+                children: [
+                    {
+                        id: 'p1',
+                        topic: 'Parent 1',
+                        children: [{ id: 'img-1', topic: '', imageRef: 'img1.png', children: [] }]
+                    },
+                    { id: 'p2', topic: 'Parent 2', children: [] }
+                ]
+            });
+            (board.getSelectedNodeId as jest.Mock).mockReturnValue('p2');
+
+            await app.loadData(JSON.stringify({
+                nodeData: {
+                    id: 'root',
+                    topic: 'Root',
+                    children: [
+                        { id: 'p1', topic: 'Parent 1', children: [] },
+                        { id: 'p2', topic: 'Parent 2', children: [] }
+                    ]
+                },
+                selectedId: 'root',
+                selectedIds: ['root']
+            }));
+
+            expect(board.loadData).toHaveBeenLastCalledWith(expect.objectContaining({
+                selectedId: 'p1',
+                selectedIds: ['p1']
+            }));
+        });
+
+        test('should focus parent node when an image node is removed on undo even if selection was null', async () => {
+            app = new MindMapApp(container);
+            const board = app.getBoard()!;
+
+            await app.loadData(JSON.stringify({
+                nodeData: { id: 'root', topic: 'Root', children: [] }
+            }));
+
+            (board.getRoot as jest.Mock).mockReturnValue({
+                id: 'root',
+                topic: 'Root',
+                children: [
+                    {
+                        id: 'p1',
+                        topic: 'Parent 1',
+                        children: [{ id: 'img-1', topic: '', imageRef: 'img1.png', children: [] }]
+                    }
+                ]
+            });
+            (board.getSelectedNodeId as jest.Mock).mockReturnValue(null);
+
+            await app.loadData(JSON.stringify({
+                nodeData: {
+                    id: 'root',
+                    topic: 'Root',
+                    children: [{ id: 'p1', topic: 'Parent 1', children: [] }]
+                },
+                selectedId: 'root',
+                selectedIds: ['root']
+            }));
+
+            expect(board.loadData).toHaveBeenLastCalledWith(expect.objectContaining({
+                selectedId: 'p1',
+                selectedIds: ['p1']
+            }));
+        });
+
+        test('should focus modified node when node topic is reverted on undo', async () => {
+            app = new MindMapApp(container);
+            const board = app.getBoard()!;
+
+            await app.loadData(JSON.stringify({
+                nodeData: { id: 'root', topic: 'Root', children: [] }
+            }));
+
+            (board.getRoot as jest.Mock).mockReturnValue({
+                id: 'root',
+                topic: 'Root',
+                children: [{ id: 'node-1', topic: 'Edited Topic', children: [] }]
+            });
+            (board.getSelectedNodeId as jest.Mock).mockReturnValue('root');
+
+            await app.loadData(JSON.stringify({
+                nodeData: {
+                    id: 'root',
+                    topic: 'Root',
+                    children: [{ id: 'node-1', topic: 'Original Topic', children: [] }]
+                },
+                selectedId: 'root',
+                selectedIds: ['root']
+            }));
+
+            expect(board.loadData).toHaveBeenLastCalledWith(expect.objectContaining({
+                selectedId: 'node-1',
+                selectedIds: ['node-1']
+            }));
+        });
+
+        test('should allow redo loadData after undo loadData updates lastSentText', async () => {
+            app = new MindMapApp(container);
+            const board = app.getBoard()!;
+
+            const t0 = JSON.stringify({
+                nodeData: { id: 'root', topic: 'Root', children: [{ id: 'p1', topic: 'P1', children: [] }] }
+            });
+            const t1 = JSON.stringify({
+                nodeData: {
+                    id: 'root',
+                    topic: 'Root',
+                    children: [{ id: 'p1', topic: 'P1', children: [{ id: 'img-1', topic: '', imageRef: 'img1.png', children: [] }] }]
+                }
+            });
+
+            await app.loadData(t1);
+            await app.loadData(t0);
+            (board.loadData as jest.Mock).mockClear();
+
+            // Redo back to t1 should NOT be skipped as duplicate of earlier t1
+            await app.loadData(t1);
+            expect(board.loadData).toHaveBeenCalledTimes(1);
+        });
+    });
+
+    describe('VS Code Undo/Redo unification', () => {
+        test('should pass maxHistorySize: 0 when vscode API is provided', () => {
+            const mockVscode = { postMessage: jest.fn() };
+            app = new MindMapApp(container, {}, undefined, mockVscode);
+
+            expect(Kakidash).toHaveBeenCalledWith(
+                container,
+                expect.objectContaining({
+                    maxHistorySize: 0
+                })
+            );
+        });
+
+        test('should flush pending change and forward Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y to VS Code', async () => {
+            const mockVscode = { postMessage: jest.fn() };
+            const onChange = jest.fn();
+            app = new MindMapApp(container, {}, onChange, mockVscode);
+            const board = app.getBoard()!;
+
+            // Put app out of syncing state
+            await app.loadData('{}');
+            const modelChangeCallback = (board.on as jest.Mock).mock.calls.find(
+                (call: any[]) => call[0] === 'model:change'
+            )[1];
+            modelChangeCallback();
+
+            const undoEvent = new KeyboardEvent('keydown', {
+                key: 'z',
+                ctrlKey: true,
+                bubbles: true,
+                cancelable: true
+            });
+            window.dispatchEvent(undoEvent);
+
+            expect(undoEvent.defaultPrevented).toBe(true);
+            expect(onChange).toHaveBeenCalledTimes(1);
+            expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: 'request-undo' });
+
+            const redoShiftZ = new KeyboardEvent('keydown', {
+                key: 'Z',
+                ctrlKey: true,
+                shiftKey: true,
+                bubbles: true,
+                cancelable: true
+            });
+            window.dispatchEvent(redoShiftZ);
+            expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: 'request-redo' });
+
+            const redoY = new KeyboardEvent('keydown', {
+                key: 'y',
+                ctrlKey: true,
+                bubbles: true,
+                cancelable: true
+            });
+            window.dispatchEvent(redoY);
+            expect(mockVscode.postMessage).toHaveBeenCalledWith({ type: 'request-redo' });
+        });
+
+        test('should not forward Ctrl+Z when editing textarea or modal dialog is open', () => {
+            const mockVscode = { postMessage: jest.fn() };
+            app = new MindMapApp(container, {}, undefined, mockVscode);
+
+            const textarea = document.createElement('textarea');
+            container.appendChild(textarea);
+            textarea.focus();
+
+            const undoInTextarea = new KeyboardEvent('keydown', {
+                key: 'z',
+                ctrlKey: true,
+                bubbles: true,
+                cancelable: true
+            });
+            textarea.dispatchEvent(undoInTextarea);
+            expect(undoInTextarea.defaultPrevented).toBe(false);
+            expect(mockVscode.postMessage).not.toHaveBeenCalledWith({ type: 'request-undo' });
+
+            textarea.blur();
+            const dialog = document.createElement('div');
+            dialog.setAttribute('data-kakidash-dialog', 'confirm');
+            document.body.appendChild(dialog);
+
+            window.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'z',
+                ctrlKey: true,
+                bubbles: true,
+                cancelable: true
+            }));
+            expect(mockVscode.postMessage).not.toHaveBeenCalledWith({ type: 'request-undo' });
         });
     });
 
@@ -664,6 +889,28 @@ describe('MindMapApp', () => {
 
             // Restore original method
             Blob.prototype.arrayBuffer = originalArrayBuffer;
+        });
+    });
+
+    describe('Incremental image map caching', () => {
+        test('should preserve existing myMemoryImageMap entries when loadData receives empty incremental images map', async () => {
+            app = new MindMapApp(container);
+            const getImageFn = (Kakidash as jest.Mock).mock.calls[0][1].getImage as (ref: string) => string | undefined;
+
+            const initialImages: Record<string, string> = {};
+            initialImages['img1.png'] = 'data:image/png;base64,FIRST';
+
+            await app.loadData(JSON.stringify({
+                nodeData: { id: 'root', topic: 'Root', children: [] }
+            }), initialImages);
+
+            expect(getImageFn('img1.png')).toBe('data:image/png;base64,FIRST');
+
+            await app.loadData(JSON.stringify({
+                nodeData: { id: 'root', topic: 'Updated', children: [] }
+            }), {});
+
+            expect(getImageFn('img1.png')).toBe('data:image/png;base64,FIRST');
         });
     });
 });

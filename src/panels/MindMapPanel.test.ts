@@ -84,6 +84,7 @@ describe('MindMapPanel', () => {
     let webviewPanel: vscode.WebviewPanel;
     let receiveMessageHandler: ((message: any) => Promise<void>) | undefined;
     let changeTextDocHandler: ((event: any) => void) | undefined;
+    let saveDocHandler: ((doc: any) => void) | undefined;
 
     beforeEach(() => {
         jest.clearAllMocks();
@@ -92,6 +93,7 @@ describe('MindMapPanel', () => {
         }, null, 2);
         receiveMessageHandler = undefined;
         changeTextDocHandler = undefined;
+        saveDocHandler = undefined;
         (vscode.env as unknown as { language: string }).language = 'en';
 
         context = {
@@ -124,6 +126,11 @@ describe('MindMapPanel', () => {
 
         (vscode.workspace.onDidChangeTextDocument as jest.Mock).mockImplementation((handler: (event: any) => void) => {
             changeTextDocHandler = handler;
+            return { dispose: jest.fn() };
+        });
+
+        (vscode.workspace.onDidSaveTextDocument as jest.Mock).mockImplementation((handler: (doc: any) => void) => {
+            saveDocHandler = handler;
             return { dispose: jest.fn() };
         });
 
@@ -324,5 +331,121 @@ describe('MindMapPanel', () => {
         });
 
         expect(vscode.env.clipboard.writeText).toHaveBeenCalledWith('node topic text');
+    });
+
+    test('should serialize request-undo and request-redo after pending change edits', async () => {
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+        let resolveEdit: (() => void) | undefined;
+        (vscode.workspace.applyEdit as jest.Mock).mockImplementationOnce(
+            () => new Promise<boolean>((resolve) => {
+                resolveEdit = () => resolve(true);
+            })
+        );
+
+        const nextText = JSON.stringify({ nodeData: { id: 'root', topic: 'Pasted', children: [] } }, null, 2);
+        await receiveMessageHandler?.({ type: 'change', text: nextText });
+        await receiveMessageHandler?.({ type: 'request-undo' });
+        await receiveMessageHandler?.({ type: 'request-redo' });
+
+        // Undo/redo must wait until the pending applyEdit finishes
+        expect(vscode.commands.executeCommand).not.toHaveBeenCalled();
+
+        resolveEdit?.();
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(vscode.commands.executeCommand).toHaveBeenNthCalledWith(1, 'undo');
+        expect(vscode.commands.executeCommand).toHaveBeenNthCalledWith(2, 'redo');
+    });
+
+    test('should skip re-reading images already sent to webview during subsequent updates', async () => {
+        (vscode.workspace.fs.readDirectory as jest.Mock).mockResolvedValue([
+            ['photo.webp', vscode.FileType.File]
+        ]);
+        (vscode.workspace.fs.readFile as jest.Mock).mockResolvedValue(Buffer.from('webp-bytes'));
+
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+        await receiveMessageHandler?.({ type: 'client:ready' });
+
+        expect(vscode.workspace.fs.readFile).toHaveBeenCalledTimes(1);
+        (vscode.workspace.fs.readFile as jest.Mock).mockClear();
+        (webviewPanel.webview.postMessage as jest.Mock).mockClear();
+
+        (vscode.workspace.fs.readDirectory as jest.Mock).mockResolvedValue([
+            ['photo.webp', vscode.FileType.File],
+            ['new.png', vscode.FileType.File]
+        ]);
+        (vscode.workspace.fs.readFile as jest.Mock).mockResolvedValue(Buffer.from('png-bytes'));
+
+        documentText = JSON.stringify({
+            nodeData: { id: 'root', topic: 'Updated', children: [] }
+        }, null, 2);
+        changeTextDocHandler?.({
+            document,
+            contentChanges: [{ text: 'Updated' }]
+        });
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(vscode.workspace.fs.readFile).toHaveBeenCalledTimes(1);
+        expect(vscode.workspace.fs.readFile).toHaveBeenCalledWith(
+            expect.objectContaining({ fsPath: '/workspace/test_images/new.png' })
+        );
+
+        const expectedImages: Record<string, string> = {};
+        expectedImages['new.png'] = `data:image/png;base64,${Buffer.from('png-bytes').toString('base64')}`;
+        expect(webviewPanel.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'update',
+            images: expectedImages
+        }));
+    });
+
+    test('should skip rewriting already saved images and rewrite after cleanupUnusedImages', async () => {
+        const panel = new MindMapPanel(context);
+        await panel.resolveCustomTextEditor(document, webviewPanel, {} as vscode.CancellationToken);
+
+        const imagesPayload: Record<string, string> = {};
+        imagesPayload['img_1.png'] = 'data:image/png;base64,AQID';
+
+        const textWithImage = JSON.stringify({
+            nodeData: {
+                id: 'root',
+                topic: 'Root',
+                children: [{ id: 'n1', topic: '', imageRef: 'img_1.png' }]
+            }
+        }, null, 2);
+
+        await receiveMessageHandler?.({ type: 'change', text: textWithImage, images: imagesPayload });
+        await new Promise((r) => setTimeout(r, 0));
+        expect(vscode.workspace.fs.writeFile).toHaveBeenCalledTimes(1);
+
+        (vscode.workspace.fs.writeFile as jest.Mock).mockClear();
+        const textWithImage2 = JSON.stringify({
+            nodeData: {
+                id: 'root',
+                topic: 'Root Edited',
+                children: [{ id: 'n1', topic: '', imageRef: 'img_1.png' }]
+            }
+        }, null, 2);
+        await receiveMessageHandler?.({ type: 'change', text: textWithImage2, images: imagesPayload });
+        await new Promise((r) => setTimeout(r, 0));
+        expect(vscode.workspace.fs.writeFile).not.toHaveBeenCalled();
+
+        // Simulate saving after deleting image node
+        documentText = JSON.stringify({
+            nodeData: { id: 'root', topic: 'Root Edited', children: [] }
+        }, null, 2);
+        (vscode.workspace.fs.readDirectory as jest.Mock).mockResolvedValue([
+            ['img_1.png', vscode.FileType.File]
+        ]);
+        saveDocHandler?.(document);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(vscode.workspace.fs.delete).toHaveBeenCalledTimes(1);
+
+        // Undo restores image node -> change includes img_1.png again -> must write back to disk
+        await receiveMessageHandler?.({ type: 'change', text: textWithImage, images: imagesPayload });
+        await new Promise((r) => setTimeout(r, 0));
+        expect(vscode.workspace.fs.writeFile).toHaveBeenCalledTimes(1);
     });
 });
