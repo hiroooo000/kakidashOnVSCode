@@ -2,28 +2,49 @@
     "$schema": "https://turbo.build/schema.json",
     "tasks": {
         "build": {
+            "inputs": [
+                "src/**/*.ts",
+                "tsconfig.json",
+                "webpack.config.js"
+            ],
             "outputs": [
                 "dist/**"
             ]
+        },
+        "typecheck": {
+            "dependsOn": [],
+            "inputs": [
+                "src/**/*.ts",
+                "tsconfig*.json"
+            ],
+            "outputs": []
         },
         "test": {
             "dependsOn": [],
             "inputs": [
                 "src/**/*.ts",
-                "test/**/*.ts"
+                "jest.config.js",
+                "tsconfig.json"
             ],
             "outputs": []
         },
         "lint": {
             "dependsOn": [],
+            "inputs": [
+                "src/**/*.ts",
+                "eslint.config.mjs"
+            ],
             "outputs": []
         },
         "package": {
-            "dependsOn": [
-                "build"
+            "dependsOn": [],
+            "inputs": [
+                "src/**/*.ts",
+                "tsconfig.json",
+                "webpack.config.js"
             ],
             "outputs": [
-                "*.vsix"
+                "dist/**"
             ]
         }
     }

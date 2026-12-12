@@ -29,11 +29,10 @@ describe('getKakidashStyles', () => {
     });
 
     it('should correctly construct border string from individual properties', () => {
-        const configMap: Record<string, any> = {
-            'style.rootNode.borderStyle': 'dotted',
-            'style.rootNode.borderWidth': 5,
-            'style.rootNode.borderColor': 'red',
-        };
+        const configMap: Record<string, unknown> = {};
+        configMap['style.rootNode.borderStyle'] = 'dotted';
+        configMap['style.rootNode.borderWidth'] = 5;
+        configMap['style.rootNode.borderColor'] = 'red';
 
         const mockConfig: ConfigurationProvider = {
             get: (key: string, defaultValue?: any) => configMap[key] ?? defaultValue
@@ -44,10 +43,9 @@ describe('getKakidashStyles', () => {
     });
 
     it('should use custom colors for background and text', () => {
-        const configMap: Record<string, any> = {
-            'style.rootNode.background': '#000000',
-            'style.rootNode.color': '#ffffff',
-        };
+        const configMap: Record<string, unknown> = {};
+        configMap['style.rootNode.background'] = '#000000';
+        configMap['style.rootNode.color'] = '#ffffff';
 
         const mockConfig: ConfigurationProvider = {
             get: (key: string, defaultValue?: any) => configMap[key] ?? defaultValue

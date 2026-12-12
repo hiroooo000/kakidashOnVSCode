@@ -10,6 +10,7 @@ declare function acquireVsCodeApi(): {
 
 declare global {
     interface Window {
+        // eslint-disable-next-line @typescript-eslint/naming-convention
         KAKIDASH_OPTIONS: KakidashOptions;
     }
 }
