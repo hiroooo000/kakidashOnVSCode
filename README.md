@@ -1,6 +1,6 @@
 # Kakidash VSCode Extension
 
-Mindmap viewer and editor for VS Code using [kakidash](https://github.com/hiroooo000/kakidash) (`0.4.3`).
+Mindmap viewer and editor for VS Code using [kakidash](https://github.com/hiroooo000/kakidash) (`0.4.5`).
 
 - [日本語版 README](README.ja.md)
 

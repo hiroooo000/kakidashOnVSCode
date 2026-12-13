@@ -10,6 +10,7 @@ eslint.config.mjs
 turbo.json
 .github/**
 .agent/**
+AGENTS.md
 .devcontainer/**
 .turbo
 .pnpm-store

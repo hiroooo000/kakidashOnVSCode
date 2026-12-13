@@ -1,6 +1,6 @@
 # Kakidash VSCode Extension
 
-[kakidash](https://github.com/hiroooo000/kakidash) (`0.4.3`) を使用した VS Code 向けマインドマップ閲覧・編集拡張機能です。
+[kakidash](https://github.com/hiroooo000/kakidash) (`0.4.5`) を使用した VS Code 向けマインドマップ閲覧・編集拡張機能です。
 
 - [English README](README.md)
 

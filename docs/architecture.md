@@ -2,7 +2,7 @@
 
 ## 1. Architecture Overview
 
-This extension is built as a **Custom Editor** for VS Code (`kakidash.mindmap`), integrating the `kakidash` (`0.4.3`) library to visualize and edit mind maps. The architecture enforces a strict separation between the **Extension Host** (Node.js environment) and the **Webview** (sandboxed Chromium environment), connected through a strongly typed message protocol.
+This extension is built as a **Custom Editor** for VS Code (`kakidash.mindmap`), integrating the `kakidash` (`0.4.5`) library to visualize and edit mind maps. The architecture enforces a strict separation between the **Extension Host** (Node.js environment) and the **Webview** (sandboxed Chromium environment), connected through a strongly typed message protocol.
 
 ### 1.1 Architecture Diagram
 
@@ -26,7 +26,7 @@ graph TD
     subgraph Webview["Webview (Browser)"]
         Main["main.ts"]
         App["MindMapApp"]
-        Kakidash["Kakidash Library (0.4.3)"]
+        Kakidash["Kakidash Library (0.4.5)"]
     end
 
     Extension -->|"Registers"| Panel

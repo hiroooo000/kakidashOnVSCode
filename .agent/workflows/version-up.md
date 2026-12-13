@@ -4,25 +4,29 @@ description: Perform version bump and release preparation
 
 // turbo-all
 1. **Cleanup and Update Environment**
-   Ensure the working tree is clean with `git status`, then switch to the main branch and pull the latest changes using `git checkout main && git pull origin main`.
+   Ensure the working tree is clean with `git status`, then switch to `main` and pull the latest changes using `git checkout main && git pull --ff-only origin main`.
 
 2. **Create Release Branch**
-   Confirm the new version (e.g., 0.1.0) with the user and execute `git checkout -b release/v[VERSION]`.
+   Determine the new version following `AGENTS.md`:
+   - Strict 3-part SemVer (`MAJOR.MINOR.PATCH`) required by `@vscode/vsce` and Visual Studio Marketplace.
+   - Align/advance with bundled `kakidash` updates or increment `PATCH` / `MINOR` for extension-only releases.
+   Confirm with the user and run `git checkout -b release/v[VERSION]`.
 
-3. **Update CHANGELOG**
-   Append the changes for this version (Features, Fixes, Chores, etc.) to `CHANGELOG.md` and `CHANGELOG_ja.md`. Create these files if they do not exist.
+3. **Upgrade `kakidash` (if applicable) and Bump Version**
+   - If upgrading `kakidash`, run `pnpm add -E kakidash@[KAKIDASH_VERSION]`.
+   - Update `"version"` in `package.json` to `[VERSION]`.
+   - Keep `kakidash` version references synchronized in `README.md`, `README.ja.md`, `docs/architecture.md`, and `docs/architecture_ja.md`.
 
-4. **Bump Version**
-   Update the `"version"` property in `package.json` to the new version.
+4. **Update CHANGELOG**
+   Update **both** `CHANGELOG.md` (English) and `CHANGELOG_ja.md` (Japanese) per `AGENTS.md`:
+   - Document extension changes (Added, Changed, Fixed, etc.).
+   - When `kakidash` is upgraded, explicitly include upstream `kakidash` library changes as well.
 
-5. **Update Dependencies and Lockfile**
-   Run `pnpm install` to synchronize `pnpm-lock.yaml`.
+5. **Sync Lockfile and Verify Quality & Packaging**
+   - Verify lockfile integrity with `CI=true pnpm install --frozen-lockfile`.
+   - Execute `pnpm run turbo:ci` (`build`, `typecheck`, `lint`, `test`) and verify 0 errors and 0 warnings.
+   - Execute `pnpm run create-vsix` to confirm `.vsix` packaging succeeds (do not commit generated `.vsix` files).
 
-6. **Final Quality Check (CI)**
-   Execute `pnpm turbo:ci` and ensure that build, test, lint, type check, and documentation generation all pass successfully.
-
-7. **Commit and Push Changes**
-   Run `git add . && git commit -m "chore: release v[VERSION]"` and push to the remote repository with `git push origin release/v[VERSION]`.
-
-8. **Release Notification**
-   Once pushed, instruct the user to create a Pull Request on GitHub. Merging into `main` will trigger the `release.yml` workflow, automatically tagging and publishing to npm.
+6. **Commit, Push, and Create Release PR**
+   Commit with an English message (`chore: release v[VERSION]`), push `release/v[VERSION]` to `origin`, and open a PR targeting `main`.
+   Merging into `main` triggers `.github/workflows/release.yml`, which creates the `v[VERSION]` tag, publishes the GitHub Release, and publishes to Visual Studio Marketplace.
