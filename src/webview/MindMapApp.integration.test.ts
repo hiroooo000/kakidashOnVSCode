@@ -311,6 +311,38 @@ describe('MindMapApp + real Kakidash integration', () => {
             expect(updated.nodeData.children[0].icon).toBe('check');
         });
 
+        test('clicking an icon item in the command palette with mouse preserves selection and assigns icon (kakidash 0.4.5+)', async () => {
+            app = new MindMapApp(container, {}, onChange, mockVscode);
+            await app.loadData(JSON.stringify(BASE_MINDMAP));
+            await flushAsync();
+            onChange.mockClear();
+
+            const board = app.getBoard()!;
+            board.selectNode('child-1');
+            container.focus();
+
+            // Open command palette -> mouse-click "> Icon" -> mouse-click "Check"
+            dispatchKey(container, 'm');
+            await flushAsync();
+
+            const iconMenuItem = Array.from(container.querySelectorAll('.command-palette li'))
+                .find((el) => /icon/i.test(el.textContent || '')) as HTMLElement | undefined;
+            expect(iconMenuItem).toBeDefined();
+            iconMenuItem!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            await flushAsync();
+
+            const checkIconItem = Array.from(container.querySelectorAll('.command-palette li'))
+                .find((el) => el.textContent?.includes('Check')) as HTMLElement | undefined;
+            expect(checkIconItem).toBeDefined();
+            checkIconItem!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            await flushAsync();
+
+            expect(board.getSelectedNodeId()).toBe('child-1');
+            expect(onChange).toHaveBeenCalled();
+            const updated = JSON.parse(onChange.mock.calls[onChange.mock.calls.length - 1][0]);
+            expect(updated.nodeData.children[0].icon).toBe('check');
+        });
+
         test('clicking Zoom Image icon opens full-resolution overlay from image store and clicking overlay closes it', async () => {
             app = new MindMapApp(container, {}, onChange, mockVscode);
             const imagesMap: Record<string, string> = {};

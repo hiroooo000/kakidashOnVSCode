@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.4.5] - 2026-12-13
+
+### Added
+- **Unified VS Code Undo/Redo Integration**: Delegated `kakidash` undo/redo history (`maxHistorySize: 0`) to VS Code's `TextDocument` history, forwarding capture-phase `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, and `Ctrl/Cmd+Y`, serializing undo/redo with pending edits, and restoring selection focus via BFS tree diffing (`reconcileSelection()`).
+- **VS Code Native Notifications & Confirmations**: Wired `kakidash` `NotificationHandler` to VS Code notification toasts and modal confirmation dialogs.
+- **Real-`kakidash` Integration Test Suite**: Added `src/webview/MindMapApp.integration.test.ts` testing unmocked `kakidash` keyboard shortcuts, clickable icons/buttons, clipboard image/text paste, and Undo/Redo focus restoration.
+
+### Changed
+- **Update `kakidash` to `0.4.5`** (from `0.4.1`, including `0.4.3` and `0.4.5` releases):
+  - *(`0.4.5`)* Fixed `CommandPalette` mouse click propagation on `<li>`, container, and overlay so clicking items no longer deselects the active node, and isolated pointer/wheel/paste events inside the palette.
+  - *(`0.4.3`)* Added differential DOM/SVG rendering, `LayoutEngine` reuse, eliminated double renders, added `notificationHandler` (`en`/`ja`), configurable `maxHistorySize`, dark theme button in `LayoutSwitcher`, JSON data spec & schema, arrow-key center-node focus, `destroy()` cleanup, default `maxNodeWidth` of `300px`, and thumbnail/`imageRef`/Markdown export fixes.
+- **Architecture & Toolchain Modernization**:
+  - Added strict Discriminated Union messaging (`src/shared/messages.ts`) and deduplicated JSON helpers (`src/shared/jsonUtils.ts`).
+  - Extracted `ImageStorageService` and `LegacyMigrator` from `MindMapPanel.ts`, and implemented idempotent `MindMapApp.dispose()`.
+  - Added `typecheck` (`tsc --noEmit`), upgraded to ESLint v9 / `typescript-eslint` v8 with `--max-warnings=0`, eliminated duplicate Turbo/webpack test runs, and updated GitHub Actions workflows.
+  - Refreshed `README.md`, `README.ja.md`, `docs/architecture.md`, and `docs/architecture_ja.md`.
+- **Release Governance**: Added `AGENTS.md` and updated `.agent/workflows/version-up.md` with 3-part SemVer and dual-language CHANGELOG rules.
+
+### Security
+- Enforced strict Webview `<meta http-equiv="Content-Security-Policy">` with cryptographic nonces (`crypto.randomBytes`), narrowed `localResourceRoots` to `dist`, escaped inline `KAKIDASH_OPTIONS` script serialization, and added filename traversal validation in `ImageStorageService.saveImages()`.
+
+### Fixed
+- Aligned extension behavior with standalone browser `kakidash` (clipboard fallback, `lastSentText` tracking on undo/redo, editing `<textarea>` text color sync, and focus preservation).
+- Optimized Undo/resync CPU usage via incremental sidecar image caching and fast-path semantic JSON comparison.
+- Safeguarded legacy `.mindmap` migration against overwriting existing `*_copy.mindmap` files and localized migration notices (`en`/`ja`).
+- Fixed `import-response` `ArrayBuffer` slicing across non-zero byte offsets and strict `SharedArrayBuffer` typing.
+
 ## [0.4.4] - 2026-11-19
 
 ### Fixed

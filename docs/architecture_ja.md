@@ -2,7 +2,7 @@
 
 ## 1. アーキテクチャ概要
 
-本拡張機能は、`kakidash` (`0.4.3`) ライブラリを統合してマインドマップを可視化・編集する VS Code の **カスタムエディタ**（`kakidash.mindmap`）です。Node.js 環境の **Extension Host** と、サンドボックス化されたブラウザ環境の **Webview** を厳格に分離し、型安全なメッセージプロトコルで連携します。
+本拡張機能は、`kakidash` (`0.4.5`) ライブラリを統合してマインドマップを可視化・編集する VS Code の **カスタムエディタ**（`kakidash.mindmap`）です。Node.js 環境の **Extension Host** と、サンドボックス化されたブラウザ環境の **Webview** を厳格に分離し、型安全なメッセージプロトコルで連携します。
 
 ### 1.1 アーキテクチャ図
 
@@ -26,7 +26,7 @@ graph TD
     subgraph Webview["Webview (Browser)"]
         Main["main.ts"]
         App["MindMapApp"]
-        Kakidash["Kakidash Library (0.4.3)"]
+        Kakidash["Kakidash Library (0.4.5)"]
     end
 
     Extension -->|"登録"| Panel
