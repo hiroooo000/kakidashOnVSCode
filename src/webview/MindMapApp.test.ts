@@ -43,6 +43,14 @@ describe('MindMapApp', () => {
         jest.clearAllMocks();
     });
 
+    afterEach(() => {
+        if (app) {
+            app.dispose();
+            app = undefined as unknown as MindMapApp;
+        }
+        document.body.innerHTML = '';
+    });
+
     test('should throw error if container is null', () => {
         expect(() => {
             new MindMapApp(null as any);
